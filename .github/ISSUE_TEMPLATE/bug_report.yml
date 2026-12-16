@@ -1,0 +1,28 @@
+name: Bug Report
+description: Report a lifecycle defect, undefined behavior, or compiler codegen regression
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Concise technical description of the defect or regression.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Toolchain & Target Environment
+      description: Compiler version (`clang++ --version`), CMake version, target triple, and relevant flags (e.g., `-fno-exceptions`, `-fsanitize=address,undefined`).
+      placeholder: "clang 23.1.7 (llvm-mingw x86_64-w64-windows-gnu), CMake 4.5.1"
+    validations:
+      required: true
+  - type: textarea
+    id: reproducer
+    attributes:
+      label: Minimal Reproducer
+      description: Self-contained C++26 snippet (`consteval` or runtime) demonstrating the issue.
+      render: cpp
+    validations:
+      required: true

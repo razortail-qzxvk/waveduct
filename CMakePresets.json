@@ -1,0 +1,71 @@
+{
+  "version": 8,
+  "cmakeMinimumRequired": {
+    "major": 4,
+    "minor": 5,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "release",
+      "displayName": "Release (ThinLTO)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "WAVEDUCT_ENABLE_LTO": "ON",
+        "WAVEDUCT_ENABLE_SANITIZERS": "OFF"
+      }
+    },
+    {
+      "name": "asan",
+      "displayName": "ASan + UBSan",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/asan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "WAVEDUCT_ENABLE_SANITIZERS": "ON",
+        "WAVEDUCT_ENABLE_LTO": "OFF"
+      }
+    },
+    {
+      "name": "freestanding-flags",
+      "displayName": "No Exceptions / No RTTI",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/no-exceptions",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "WAVEDUCT_NO_EXCEPTIONS": "ON",
+        "WAVEDUCT_ENABLE_LTO": "ON"
+      }
+    },
+    {
+      "name": "llvm-mingw-release",
+      "displayName": "Windows llvm-mingw Release",
+      "inherits": "release",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/llvm-mingw.cmake"
+    },
+    {
+      "name": "llvm-mingw-asan",
+      "displayName": "Windows llvm-mingw ASan + UBSan",
+      "inherits": "asan",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/llvm-mingw.cmake"
+    },
+    {
+      "name": "llvm-mingw-no-exceptions",
+      "displayName": "Windows llvm-mingw (-fno-exceptions -fno-rtti)",
+      "inherits": "freestanding-flags",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/llvm-mingw.cmake"
+    }
+  ],
+  "buildPresets": [
+    { "name": "llvm-mingw-release", "configurePreset": "llvm-mingw-release" },
+    { "name": "llvm-mingw-asan", "configurePreset": "llvm-mingw-asan" },
+    { "name": "llvm-mingw-no-exceptions", "configurePreset": "llvm-mingw-no-exceptions" }
+  ],
+  "testPresets": [
+    { "name": "llvm-mingw-release", "configurePreset": "llvm-mingw-release", "output": { "outputOnFailure": true } },
+    { "name": "llvm-mingw-asan", "configurePreset": "llvm-mingw-asan", "output": { "outputOnFailure": true } },
+    { "name": "llvm-mingw-no-exceptions", "configurePreset": "llvm-mingw-no-exceptions", "output": { "outputOnFailure": true } }
+  ]
+}

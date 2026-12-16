@@ -1,0 +1,14 @@
+---
+Language: Cpp
+BasedOnStyle: LLVM
+ColumnLimit: 0
+BraceWrapping:
+  AfterEnum: false
+AllowShortEnumsOnASingleLine: true
+AllowShortLoopsOnASingleLine: true
+AllowShortIfStatementsOnASingleLine: WithoutElse
+BreakTemplateDeclarations: Leave
+DerivePointerAlignment: false
+PointerAlignment: Left
+SortIncludes:
+  Enabled: true

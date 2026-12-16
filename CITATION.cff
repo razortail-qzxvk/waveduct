@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+title: "waveduct: Zero-Allocation Static SESE Dataflow Circuits and Deterministic Frontier Interleaving in C++26"
+message: "If you use waveduct or build upon its concurrency model, please cite it using the metadata below."
+type: software
+authors:
+  - name: "razortail"
+repository-code: "https://github.com/razortail-qzxvk/waveduct"
+url: "https://github.com/razortail-qzxvk/waveduct"
+license: "Apache-2.0 WITH LLVM-exception"
+version: "0.1.0"
+date-released: "2026-12-16"
+keywords:
+  - "c++26"
+  - "c++-modules"
+  - "concurrency"
+  - "dataflow"
+  - "embedded-systems"
+  - "deterministic-simulation"
+  - "zero-allocation"

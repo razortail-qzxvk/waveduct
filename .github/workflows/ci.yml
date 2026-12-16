@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: ["master"]
+  pull_request:
+    branches: ["master"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CMAKE_VERSION: "4.5.1"
+  LLVM_MINGW_TAG: "20261202"
+  NINJA_VERSION: "1.13.2"
+
+jobs:
+  windows-llvm-mingw:
+    name: Windows (${{ matrix.preset }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        preset:
+          - llvm-mingw-release
+          - llvm-mingw-asan
+          - llvm-mingw-no-exceptions
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache toolchains
+        id: cache-toolchains
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/toolchains/cmake-${{ env.CMAKE_VERSION }}
+            ${{ runner.temp }}/toolchains/llvm-mingw-${{ env.LLVM_MINGW_TAG }}
+            ${{ runner.temp }}/toolchains/ninja-${{ env.NINJA_VERSION }}
+          key: win-x64-cmake-${{ env.CMAKE_VERSION }}-llvm-mingw-${{ env.LLVM_MINGW_TAG }}-ninja-${{ env.NINJA_VERSION }}
+
+      - name: Provision CMake, llvm-mingw, and Ninja
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = "${{ runner.temp }}/toolchains"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+
+          $cmakeDir = "$root/cmake-${{ env.CMAKE_VERSION }}"
+          if (-not (Test-Path "$cmakeDir/bin/cmake.exe")) {
+            $zip = "$root/cmake.zip"
+            curl.exe -fL "https://github.com/Kitware/CMake/releases/download/v${{ env.CMAKE_VERSION }}/cmake-${{ env.CMAKE_VERSION }}-windows-x86_64.zip" -o $zip
+            Expand-Archive -Path $zip -DestinationPath $root -Force
+            Rename-Item "$root/cmake-${{ env.CMAKE_VERSION }}-windows-x86_64" $cmakeDir
+            Remove-Item $zip -Force
+          }
+
+          $llvmDir = "$root/llvm-mingw-${{ env.LLVM_MINGW_TAG }}"
+          if (-not (Test-Path "$llvmDir/bin/clang++.exe")) {
+            $zip = "$root/llvm-mingw.zip"
+            curl.exe -fL "https://github.com/mstorsjo/llvm-mingw/releases/download/${{ env.LLVM_MINGW_TAG }}/llvm-mingw-${{ env.LLVM_MINGW_TAG }}-ucrt-x86_64.zip" -o $zip
+            Expand-Archive -Path $zip -DestinationPath $root -Force
+            Rename-Item "$root/llvm-mingw-${{ env.LLVM_MINGW_TAG }}-ucrt-x86_64" $llvmDir
+            Remove-Item $zip -Force
+          }
+
+          $ninjaDir = "$root/ninja-${{ env.NINJA_VERSION }}"
+          if (-not (Test-Path "$ninjaDir/ninja.exe")) {
+            New-Item -ItemType Directory -Force -Path $ninjaDir | Out-Null
+            $zip = "$root/ninja.zip"
+            curl.exe -fL "https://github.com/ninja-build/ninja/releases/download/v${{ env.NINJA_VERSION }}/ninja-win.zip" -o $zip
+            Expand-Archive -Path $zip -DestinationPath $ninjaDir -Force
+            Remove-Item $zip -Force
+          }
+
+          "$cmakeDir/bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$ninjaDir"     | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "LLVM_MINGW_ROOT=$llvmDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Verify toolchain versions
+        shell: pwsh
+        run: |
+          cmake --version
+          ninja --version
+          & "$env:LLVM_MINGW_ROOT/bin/clang++.exe" --version
+
+      - name: Configure (${{ matrix.preset }})
+        shell: pwsh
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build (${{ matrix.preset }})
+        shell: pwsh
+        run: cmake --build --preset ${{ matrix.preset }}
+
+      - name: Test (${{ matrix.preset }})
+        shell: pwsh
+        run: ctest --preset ${{ matrix.preset }}
