@@ -104,6 +104,7 @@ Additional presets are provided in [`CMakePresets.json`](CMakePresets.json) for 
 ### Downstream CMake Integration
 
 ```cmake
+# Host project requires CMAKE_CXX_STANDARD >= 26 and CMAKE_CXX_MODULE_STD ON
 add_subdirectory(waveduct)
 target_link_libraries(your_target PRIVATE waveduct::waveduct)
 ```

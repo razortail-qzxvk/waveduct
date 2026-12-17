@@ -230,6 +230,104 @@ constexpr bool test_reusable_board_and_move_only_yield() {
   return eval(std::move(move_work), seed_policy{2026}) == 42;
 }
 
+// 12. Immediate `when_frame` slot reset across waves + tail-reentrant `push` inside `commit`
+constexpr bool test_when_slot_reset_and_tail_reentry() {
+  struct tracked_box {
+    int* active_payloads;
+    int* raw_shells;
+    int val;
+
+    constexpr tracked_box(int* payloads, int* shells, int v) noexcept
+        : active_payloads(payloads), raw_shells(shells), val(v) {
+      ++(*active_payloads);
+      ++(*raw_shells);
+    }
+    tracked_box(const tracked_box&) = delete;
+    tracked_box& operator=(const tracked_box&) = delete;
+    constexpr tracked_box(tracked_box&& other) noexcept
+        : active_payloads(std::exchange(other.active_payloads, nullptr)),
+          raw_shells(other.raw_shells),
+          val(other.val) {
+      ++(*raw_shells);
+    }
+    tracked_box& operator=(tracked_box&&) = delete;
+    constexpr ~tracked_box() {
+      if (active_payloads != nullptr) --(*active_payloads);
+      --(*raw_shells);
+    }
+  };
+
+  // (a) Zero idle retention between waves: `fork_ctx` and `join_slots` destruct prior to `commit`
+  {
+    int payloads = 0;
+    int shells = 0;
+    int sum = 0;
+    bool clean_at_commit = true;
+
+    auto circuit =
+        when(yield() | then([&](const tracked_box& in) { return tracked_box{&payloads, &shells, in.val * 2}; }),
+             yield() | then([&](const tracked_box& in) { return tracked_box{&payloads, &shells, in.val + 2}; }));
+
+    frontier_for<decltype(circuit)> f{};
+    auto board = materialize(
+        std::move(circuit),
+        commit([&](tracked_box&& a, tracked_box&& b) {
+          if (payloads != 2 || shells != 3) clean_at_commit = false;
+          sum += a.val + b.val;
+        }),
+        sig<void(tracked_box)>{},
+        &f);
+
+    for (int sample : {3, 4, 5}) {
+      push(board, tracked_box{&payloads, &shells, sample});
+      drain(f, fifo_policy{});
+      if (payloads != 0 || shells != 0) return false;
+    }
+    if (!clean_at_commit || sum != 42) return false;
+  }
+
+  // (b) Tail-reentrant `push(board, ...)` inside `commit` prior to reading current wave outputs
+  {
+    int payloads = 0;
+    int shells = 0;
+    int total = 0;
+    std::array<int, 3> inputs{3, 4, 5};
+    std::size_t next_idx = 0;
+
+    void (*kick_next)(void*, int*, int*, int) = nullptr;
+    void* board_addr = nullptr;
+
+    auto circuit =
+        when(then([&](const tracked_box& in) { return tracked_box{&payloads, &shells, in.val * 2}; }),
+             then([&](const tracked_box& in) { return tracked_box{&payloads, &shells, in.val + 2}; }));
+
+    auto board = materialize(
+        std::move(circuit),
+        commit([&](tracked_box&& a, tracked_box&& b) {
+          if (next_idx < inputs.size()) {
+            const int next_val = inputs[next_idx++];
+            kick_next(board_addr, &payloads, &shells, next_val);
+          }
+          total += a.val + b.val;
+        }),
+        sig<void(tracked_box)>{},
+        unbound{});
+
+    using board_t = decltype(board);
+    board_addr = static_cast<void*>(std::addressof(board));
+    kick_next = [](void* ptr, int* p_cnt, int* s_cnt, int v) {
+      push(*static_cast<board_t*>(ptr), tracked_box{p_cnt, s_cnt, v});
+    };
+
+    const int first_val = inputs[next_idx++];
+    kick_next(board_addr, &payloads, &shells, first_val);
+
+    if (total != 42 || payloads != 0 || shells != 0) return false;
+  }
+
+  return true;
+}
+
 // Compile-time formal proofs (`consteval` evaluation)
 static_assert(test_linear_and_associativity());
 static_assert(test_multi_source_when());
@@ -242,6 +340,7 @@ static_assert(test_route_homogeneity_constraint());
 static_assert(test_compile_time_max_frontier());
 static_assert(test_frontier_interleaving_and_seed_determinism());
 static_assert(test_reusable_board_and_move_only_yield());
+static_assert(test_when_slot_reset_and_tail_reentry());
 
 } // namespace
 
@@ -257,7 +356,8 @@ int main() {
       test_when_route_interleaved() &&
       test_route_homogeneity_constraint() &&
       test_frontier_interleaving_and_seed_determinism() &&
-      test_reusable_board_and_move_only_yield();
+      test_reusable_board_and_move_only_yield() &&
+      test_when_slot_reset_and_tail_reentry();
 
   return ok ? 0 : 1;
 }

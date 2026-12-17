@@ -4,6 +4,17 @@ All notable changes to `waveduct` will be documented in this file.
 
 The project adheres to Semantic Versioning. Prior to `1.0.0`, minor version increments (`0.x.0`) may introduce breaking API changes to preserve architectural purity.
 
+## [0.1.1] - 2026-12-17
+
+### Fixed
+
+- **Lifecycle Hygiene (`waveduct:when`)**: Extract branch outputs into a stack tuple and reset both `fork_ctx` and all `join_slots` immediately upon `when_frame` confluence prior to invoking `downstream` (`join_arrive`), eliminating idle cross-wave payload retention and ensuring safe tail-reentrant `push(board, ...)` inside `commit` callbacks (verified via `consteval` formal proof and ASan/UBSan tests).
+- **Citation & Build Presets**: Use the base SPDX enum identifier `Apache-2.0` paired with `license-url` in `CITATION.cff` for strict CFF 1.2.0 / Zenodo DOI schema compatibility (full repository license remains `Apache-2.0 WITH LLVM-exception`), and add matching generic `buildPresets` and `testPresets` entries (`release`, `asan`, `freestanding-flags`) in `CMakePresets.json`.
+
+### Documentation
+
+- Clarify `CMAKE_CXX_STANDARD >= 26` and `CMAKE_CXX_MODULE_STD ON` prerequisites in downstream CMake `add_subdirectory` snippets (`README.md`, `README.zh-CN.md`).
+
 ## [0.1.0] - 2026-12-16
 
 ### Added

@@ -104,6 +104,7 @@ ctest --preset llvm-mingw-release
 ### 下游 CMake 集成
 
 ```cmake
+# 宿主工程需启用 CMAKE_CXX_STANDARD >= 26 与 CMAKE_CXX_MODULE_STD ON
 add_subdirectory(waveduct)
 target_link_libraries(your_target PRIVATE waveduct::waveduct)
 ```

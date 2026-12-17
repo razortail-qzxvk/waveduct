@@ -59,11 +59,17 @@
     }
   ],
   "buildPresets": [
+    { "name": "release", "configurePreset": "release" },
+    { "name": "asan", "configurePreset": "asan" },
+    { "name": "freestanding-flags", "configurePreset": "freestanding-flags" },
     { "name": "llvm-mingw-release", "configurePreset": "llvm-mingw-release" },
     { "name": "llvm-mingw-asan", "configurePreset": "llvm-mingw-asan" },
     { "name": "llvm-mingw-no-exceptions", "configurePreset": "llvm-mingw-no-exceptions" }
   ],
   "testPresets": [
+    { "name": "release", "configurePreset": "release", "output": { "outputOnFailure": true } },
+    { "name": "asan", "configurePreset": "asan", "output": { "outputOnFailure": true } },
+    { "name": "freestanding-flags", "configurePreset": "freestanding-flags", "output": { "outputOnFailure": true } },
     { "name": "llvm-mingw-release", "configurePreset": "llvm-mingw-release", "output": { "outputOnFailure": true } },
     { "name": "llvm-mingw-asan", "configurePreset": "llvm-mingw-asan", "output": { "outputOnFailure": true } },
     { "name": "llvm-mingw-no-exceptions", "configurePreset": "llvm-mingw-no-exceptions", "output": { "outputOnFailure": true } }

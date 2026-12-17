@@ -13,7 +13,7 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
 endif()
 
 project(waveduct
-  VERSION 0.1.0
+  VERSION 0.1.1
   DESCRIPTION "Zero-allocation static SESE dataflow circuits and deterministic frontier interleaving in C++26"
   HOMEPAGE_URL "https://github.com/razortail-qzxvk/waveduct"
   LANGUAGES CXX

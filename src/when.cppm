@@ -43,7 +43,9 @@ struct fork_pin_box<U&> {
 };
 
 template <typename RawInSigTag>
-struct fork_storage {};
+struct fork_storage {
+  constexpr void reset() noexcept {}
+};
 template <typename A0, typename... As>
 struct fork_storage<sig<void(A0, As...)>> {
   std::optional<std::tuple<typename fork_pin_box<A0>::stored_t,
@@ -61,6 +63,10 @@ struct fork_storage<sig<void(A0, As...)>> {
       fn(fork_pin_box<A0>::borrow(std::get<0>(*saved)),
          fork_pin_box<As>::borrow(std::get<Is + 1>(*saved))...);
     }(std::index_sequence_for<As...>{});
+  }
+
+  constexpr void reset() noexcept {
+    saved.reset();
   }
 };
 
@@ -88,6 +94,7 @@ template <>
 struct join_slot<void()> {
   constexpr void store() noexcept {}
   constexpr auto take_refs() noexcept { return std::tuple<>{}; }
+  constexpr void reset() noexcept {}
 };
 template <typename... Ts>
 struct join_slot<void(Ts...)> {
@@ -96,6 +103,9 @@ struct join_slot<void(Ts...)> {
   constexpr void store(Args&&... args) { data.emplace(std::forward<Args>(args)...); }
   constexpr auto take_refs() noexcept {
     return std::apply([](auto&... xs) { return std::forward_as_tuple(std::move(xs)...); }, *data);
+  }
+  constexpr void reset() noexcept {
+    data.reset();
   }
 };
 
@@ -197,12 +207,21 @@ template <typename InSig,
           typename... Subs>
 constexpr void join_arrive(when_frame<InSig, Ctx, Pred, Succ, std::index_sequence<Is...>, Subs...>& frame) {
   if (!frame.join_barrier.arrive()) return;
-  auto flat_refs = std::tuple_cat(frame.join_slots.template get<Is>().take_refs()...);
-  std::apply(
-      [&](auto&&... outs) {
-        push(frame.downstream, std::forward<decltype(outs)>(outs)...);
+  // Extract branch outputs into a local stack tuple and immediately reset `fork_ctx`
+  // and all `join_slots` prior to invoking `downstream`, preventing idle cross-wave
+  // resource retention and ensuring safe tail-reentrant `push(board, ...)` from `commit`.
+  auto flat_vals = std::apply(
+      [](auto&&... elems) {
+        return std::tuple<std::remove_cvref_t<decltype(elems)>...>(std::forward<decltype(elems)>(elems)...);
       },
-      std::move(flat_refs));
+      std::tuple_cat(frame.join_slots.template get<Is>().take_refs()...));
+  frame.fork_ctx.reset();
+  (frame.join_slots.template get<Is>().reset(), ...);
+  std::apply(
+      [&](auto&... outs) {
+        push(frame.downstream, std::move(outs)...);
+      },
+      flat_vals);
 }
 
 template <typename InSig,
