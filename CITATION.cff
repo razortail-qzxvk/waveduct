@@ -8,6 +8,7 @@ repository-code: "https://github.com/razortail-qzxvk/waveduct"
 url: "https://github.com/razortail-qzxvk/waveduct"
 license: "Apache-2.0"
 license-url: "https://github.com/razortail-qzxvk/waveduct/blob/master/LICENSE"
+doi: "10.5281/zenodo.25315247"
 version: "0.1.1"
 date-released: "2026-12-17"
 keywords:
