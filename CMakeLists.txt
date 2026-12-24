@@ -13,8 +13,8 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
 endif()
 
 project(waveduct
-  VERSION 0.1.1
-  DESCRIPTION "Zero-allocation static SESE dataflow circuits and deterministic frontier interleaving in C++26"
+  VERSION 0.2.0
+  DESCRIPTION "Zero-allocation static SESE dataflow boards, domain-typed hardware registers, and deterministic multi-lane scheduling in C++26"
   HOMEPAGE_URL "https://github.com/razortail-qzxvk/waveduct"
   LANGUAGES CXX
 )
@@ -27,6 +27,7 @@ option(WAVEDUCT_NO_EXCEPTIONS     "Compile with -fno-exceptions and -fno-rtti" O
 
 # ============================================================================
 # Primary C++26 Module Library Target
+# Exports `waveduct` as well as standalone `shift_register` and `triple_buffer`.
 # ============================================================================
 
 add_library(waveduct)
@@ -43,13 +44,15 @@ target_sources(waveduct
     FILE_SET CXX_MODULES
     BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/src"
     FILES
-      src/core.cppm
-      src/frontier.cppm
-      src/endpoints.cppm
+      src/shift_register.cppm
+      src/triple_buffer.cppm
+      src/extra.cppm
       src/then.cppm
-      src/when.cppm
       src/route.cppm
-      src/yield.cppm
+      src/when.cppm
+      src/to.cppm
+      src/eval.cppm
+      src/super.cppm
       src/waveduct.cppm
 )
 
@@ -137,20 +140,24 @@ endfunction()
 if(WAVEDUCT_BUILD_TESTS)
   enable_testing()
 
+  add_executable(waveduct_standalone_registers_test tests/standalone_registers_test.cpp)
+  target_link_libraries(waveduct_standalone_registers_test PRIVATE waveduct::waveduct waveduct_build_flags)
+  waveduct_register_test(waveduct.standalone_registers_test waveduct_standalone_registers_test)
+
   add_executable(waveduct_self_test tests/self_test.cpp)
   target_link_libraries(waveduct_self_test PRIVATE waveduct::waveduct waveduct_build_flags)
   waveduct_register_test(waveduct.self_test waveduct_self_test)
 endif()
 
 if(WAVEDUCT_BUILD_EXAMPLES)
-  add_executable(waveduct_example_seed_interleaving examples/seed_interleaving.cpp)
-  target_link_libraries(waveduct_example_seed_interleaving PRIVATE waveduct::waveduct waveduct_build_flags)
+  add_executable(waveduct_example_heterogeneous_board examples/heterogeneous_board.cpp)
+  target_link_libraries(waveduct_example_heterogeneous_board PRIVATE waveduct::waveduct waveduct_build_flags)
 
-  add_executable(waveduct_example_reusable_board examples/reusable_board.cpp)
-  target_link_libraries(waveduct_example_reusable_board PRIVATE waveduct::waveduct waveduct_build_flags)
+  add_executable(waveduct_example_quota_micro_stepping examples/quota_micro_stepping.cpp)
+  target_link_libraries(waveduct_example_quota_micro_stepping PRIVATE waveduct::waveduct waveduct_build_flags)
 
   if(WAVEDUCT_BUILD_TESTS)
-    waveduct_register_test(waveduct.example.seed_interleaving waveduct_example_seed_interleaving)
-    waveduct_register_test(waveduct.example.reusable_board waveduct_example_reusable_board)
+    waveduct_register_test(waveduct.example.heterogeneous_board waveduct_example_heterogeneous_board)
+    waveduct_register_test(waveduct.example.quota_micro_stepping waveduct_example_quota_micro_stepping)
   endif()
 endif()

@@ -1,65 +1,81 @@
 # Concurrency Model & Architectural Rationale
 
-This document summarizes the conceptual model and physical C++ design tradeoffs behind `waveduct`.
+This document summarizes the three-dimensional conceptual model and physical C++26 mechanics behind `waveduct`. For current design boundaries, early-stage scheduling caveats, and anti-patterns, see [`known-limitations.md`](known-limitations.md).
 
 ---
 
-## 1. Two Models of Execution: Sequential Control vs. Causal Dataflow
+## 1. Three Orthogonal Dimensions: Node, Thread, and Super
 
-Software concurrency sits at the boundary between two distinct models of computation:
+`waveduct` decomposes static concurrent software circuits into three orthogonal responsibilities:
 
-1. **Sequential Control Flow ("Tape 1")**: Classical imperative execution built from `;`, `if`, and `while`. A single program counter walks a control-flow graph (CFG) carrying one active token at a time. When multiple execution heads (threads or fibers) share mutable memory on this sequential substrate without structural awareness of one another, external synchronization primitives (locks, atomics, memory barriers) become mandatory.
-2. **Causal Dataflow Graphs ("Tape 2")**: Directed acyclic graphs (DAGs) whose edges represent causal partial order (data readiness) rather than instruction-pointer jumps, and where multiple tokens may inhabit parallel branches simultaneously—analogous to synchronous reactive circuits, Petri nets, or structured sender/receiver graphs.
+### 1.1 Node Dimension (Causal SESE Algebra)
 
-In pure causal hardware (such as self-timed asynchronous logic), no global stepper or task queue exists: signals propagate wherever upstream inputs converge. When embedding a causal dataflow model inside C++ on a sequential von Neumann CPU, however, two explicit bridges are required:
+Classical imperative code (`;`, `if`, `while`) walks a sequential control-flow graph with a single instruction pointer. `waveduct` expresses causal partial order as closed **Single-Entry Single-Exit (SESE)** supernodes over a left-associated expression tree:
 
-- **Payload boundaries** where values enter the causal graph from sequential code (`admit` or open-circuit `push`) and exit back into sequential side effects (`commit`).
-- **Execution multiplexing** when the sequential host wishes to interleave, budget, or deterministically simulate multiple concurrent branches on a single execution head (`frontier` + `yield`).
+- **Sequential Composition (`a | b`)**: Node descriptors store only `pred` (via `left_associate`), so `(a | b) | c` and `a | (b | c)` normalize to the exact same C++ type without carrying a `Succ` template parameter.
+- **Linear Morphism (`then(fn)`)**: Applies `fn` to incoming values; `void` returns eliminate automatically to an empty pack, while lvalue references (`T&`) pass through without decay.
+- **Exclusive Coproduct (`route(sel, b0, ...)` and `match(sel, b0, ...)`)**: `route` borrows arguments as `const T&...` for index selection and forwards full ownership into the single chosen branch; `match` lowers `std::variant`-producing selectors directly onto `then | route`. All branches must converge to an identical output duct.
+- **Parallel Product (`when(b0, b1, ...)`)**: Broadcasts incoming arguments as `const T&...` across $N$ branches and flattens heterogeneous branch outputs in declaration order (`void` branches act as unit elements).
+
+### 1.2 Thread Dimension (`Domain`-Coupled Ducts & Hardware Registers)
+
+Rather than treating execution contexts as runtime scheduler pointers queried dynamically, `waveduct` encodes physical topology directly into the compile-time channel signature (`Duct`):
+
+```cpp
+std::type_identity<Domain(Args...)>
+```
+
+Each `Domain<DomainDesc{.core, .thread, .notify}, LaneId>` identifies a physical CPU/DSP core, a preemption thread or ISR context, an optional non-blocking doorbell hook (`notify`), and a logical cooperative lane (`Domain::lane<Id>`) sharing the same thread.
+
+- **Polarized SESE Domain Conservation**: `then`, `route`, and `when` strictly conserve `Domain` from entry to exit. Any branch that offloads work to another domain inside `when` or `route` must return to the enclosing domain before confluence. Consequently, `when` and `route` confluence counters never require atomic read-modify-write instructions.
+- **Exclusive Domain-Crossing Primitive (`to`)**: `to<Dest, ...>()` is the sole construct permitted to change `Domain`. When `SrcDomain == DestDomain`, `to` obeys the functor identity law and evaporates to **zero bytes** during materialization.
+- **Topology-Deduced Synchronization Policies**: Across distinct domains, `ToFrame` inherits from a standalone hardware register substrate (`shift_register` / `triple_buffer`) and selects the weakest sound memory-order policy at compile time:
+  1. `single_thread` (`Src.core == Dst.core && Src.thread == Dst.thread`, distinct `lane_id` or `yield()`): plain non-atomic loads/stores, 1-byte alignment.
+  2. `same_core` (`Src.core == Dst.core && Src.thread != Dst.thread`, e.g., single-core MCU `ISR <-> MainLoop`): `memory_order_relaxed` single-instruction accesses paired with compiler `std::atomic_signal_fence`, **zero hardware bus barriers**, 1-byte line alignment.
+  3. `cross_core` (`Src.core != Dst.core`, SMP/AMP): `load(acquire)` / `store(release)` (or `exchange(acq_rel)` in `TripleBuffer`) with **128-byte cache-line isolation** between control cursors and payload slots to eliminate false sharing.
+
+### 1.3 Super Dimension (In-Place Board Materialization & Static Cut Extraction)
+
+The super dimension anchors the abstract graph into immovable static or stack memory (`Board`) and partitions driving authority across execution heads:
+
+- **`MakeSucc` Prvalue Nesting**: Backward `materialize` threads prvalue factory closures from `EndSink` back to entry. Combined with aggregate `ProductBox` branch storage, every frame constructs directly at its final memory address via C++17 guaranteed copy elision (`0` heap allocations, `0` moves).
+- **Monochrome Fast Path vs. 1-Byte Async Envelope**: `has_cut` statically detects whether a `when` or `route` supernode encloses any register cut (`is_async`). Cut-free supernodes carry **0 state bytes** (`RouteState<false>`, `WhenState<false>`) and trigger `when` confluence statically on the last branch (`I + 1 == branch_count`). Async supernodes add only a **1-byte** state (`bool busy` or `uint8_t pending`), enforcing a single-wave-in-flight envelope across the SESE region so fast branches cannot overtake slow branches out of causal FIFO order.
+- **Post-Order DAG DFS (`ExtractUriSet`) & Capability Bijection (`RWHeadCert`)**: Without storing runtime pointer tables, `ExtractUriSet` performs a compile-time post-order DFS over the materialized `Root` type, producing zero-storage member-offset paths (`Uri<StepDown, StepBranch<I>, ...>`) for every materialized `ToFrame`. `board.bind_certs<Ds...>()` verifies a compile-time bijection against `Board::Domains` and issues one move-only `RWHeadCert` per domain (`admit` enabled iff `D == EntryDomain`; `conduct` enabled iff `D` owns destination `ToFrame` cuts).
+- **`consteval` Global Chaos Model Checking**: `Board::all_to_frame_refs()` is marked `consteval`—inaccessible at runtime so capability isolation cannot be bypassed, yet enabling deterministic SplitMix64 random-interleaving model checking across all cores, ISRs, and lanes inside `static_assert` proofs.
 
 ---
 
-## 2. Minimal SESE Algebra & Compile-Time Dual Wiring
+## 2. Kahn Determinism vs. Wait-Free Overwrite (`ShiftRegister` vs. `TripleBuffer`)
 
-`waveduct` restricts graph composition to closed **Single-Entry Single-Exit (SESE)** supernodes so that every split of active wavefront heads has a statically paired confluence point:
+`to` supports two distinct SPSC register substrates whose formal guarantees differ fundamentally:
 
-- **Composition (`a | b`)**: Sequential morphism composition over open or closed subgraphs.
-- **Product (`when(b0, b1, ...)`)**: Logical AND / fork-join supernode. A single incoming head splits into $N$ concurrent branch heads and collapses back into a single downstream head once all $N$ branches arrive (`void()` outputs act as unit elements). Incoming payloads—including move-only types—are pinned in the enclosing `when_frame` for the duration of the wave and borrowed across branches as `const T&`, avoiding heap allocation or shared reference counting.
-- **Coproduct (`route(selector, b0, b1, ...)`)**: Logical OR / exclusive conditional supernode. The selector borrows arguments via `const T&...` to choose one branch index while forwarding full value ownership into the selected branch; all branches merge into a single homogeneous output signature verified at compile time.
+### 2.1 Within the Kahn Process Network Regime (`to<Dest, Cap>()` / `ShiftRegister`)
 
-### Dual Passes at Compile Time (`chain` $\leftrightarrow$ `materialize`)
+By default, `to<Dest, Cap>()` (default `Cap = 4`, mirrored `[0, 2*Cap)` divisionless ring for `Cap >= 2` and 1-byte flip-flop for `Cap == 1`) pairs bounded FIFO storage with `LocalReady` downstream probing. Before a producer admits a wave or a consumer pops a `ToFrame`, `LocalReady::check` verifies that every reachable next-hop register has space and no intervening async `when`/`route` envelope is `busy`.
 
-A causal primitive requires bidirectional information flow between upstream and downstream nodes. General-purpose frameworks such as WG21 P2300 establish a forward completion channel (`set_value` / `set_error` / `set_stopped`) alongside a runtime backward query channel (environment queries on the receiver for allocators, schedulers, and stop tokens).
+Under this contract, the subgraph forms a bounded **Kahn Process Network (KPN)**:
+- **Lossless & Order-Preserving**: No token is dropped or reordered; output sequences depend solely on input sequences, invariant to thread scheduling jitter.
+- **Engineering Cost**: Graph authors must account for backpressure—sizing `Cap` to absorb expected bursts (or ping-ponging explicit workspace pointers `Ws*` with `Cap = 2`) and handling `busy` rejection via `can_admit()` / `try_admit()` at external boundaries.
 
-Because `waveduct` targets static topologies without dynamic allocators or runtime cancellation tokens, it shifts the dual wiring entirely to compile time:
+### 2.2 Exiting the Kahn Regime (`to<Dest, TripleBuffer>()`)
 
-1. **Forward Pass (`operator|` $\rightarrow$ `chain`)**: Accumulates unbound node descriptors from upstream to downstream while deducing value-channel signatures via `transfer_sig`.
-2. **Backward Pass (`materialize`)**: Folds downstream continuations and the optional wavefront host pointer (`Ctx`) from exit back to entry.
+`to<Dest, TripleBuffer>()` replaces the FIFO queue with a 3-slot wait-free O(1) overwrite mailbox:
+- `can_push()` is **unconditionally `true`**, severing upstream backpressure so hard real-time producers never stall on downstream busy states.
+- Each producer push atomically swaps its freshly written slot into the shared middle cell and sets `fresh_bit`, **overwriting and discarding any unconsumed intermediate value**.
 
-To ensure zero move overhead and stable internal `this` pointers (`fork_port`, `join_port`, `select_port`, `merge_port`), `when_frame` and `route_frame` delete their copy and move constructors. Variadic subgraphs are stored inside `product_box`, a structural aggregate (unlike `std::tuple`) that preserves **C++17 guaranteed copy elision** across arbitrary nesting depths.
+> [!IMPORTANT]
+> **When Leaving Kahn Semantics Is Safe—and When to Avoid It**
+>
+> Introducing `TripleBuffer` intentionally sacrifices history completeness; the graph is **no longer a Kahn network**.
+> - **Recommended (`Producer Rate >> Consumer Rate`)**: High-rate control loops or ISRs publishing tear-free latest state snapshots (telemetry, thermal interlocks, slow supervisory loops) to a much slower consumer. Because the consumer samples a quasi-continuous stream at a lower Nyquist/supervisory rate, retaining only the freshest sealed frame yields predictable behavior without blocking the fast domain.
+> - **Not Recommended (Near-Equal Nominal Rates)**: Do **not** place `TripleBuffer` between domains operating at similar frequencies (or integer-locked synchronous rates). Minor phase drift or jitter near 1:1 rates causes non-deterministic single-frame drops and dry polls; use `ShiftRegister<Cap>` for equal-rate elastic phase locking.
 
 ---
 
-## 3. Wavefront (`frontier`) and Cooperative `yield`
+## 3. Intra-Domain `yield()` and Reverse-Topological Micro-Stepping
 
-In a causal DAG, a **wavefront** (or antichain) is the set of active branch heads whose upstream causal dependencies are satisfied at a given logical instant. Because elements on the same wavefront are causally independent, advancing them in any order preserves partial-order correctness.
+Cooperative slicing of long single-core computations (`yield()`) requires no separate coroutine frame or external task queue. Instead, `yield()` is unified directly into `:to` as `ToNode<Unbound, YieldSpec>`:
 
-### Peak Wavefront Capacity Theorem ($W_{\max}$)
-
-Because every `waveduct` construct is a closed SESE supernode, the maximum number of simultaneously suspended wavefront heads $W_{\max}$ is an exact compile-time constant (`max_frontier_v<Graph>`):
-
-$$W_{\max}(\text{then}) = W_{\max}(\text{pred}), \quad W_{\max}(\text{yield}) = W_{\max}(\text{pred})$$
-
-$$W_{\max}(\text{when}(B_1, \dots, B_k)) = \max\!\left(W_{\max}(\text{pred}),\; \sum_{i=1}^{k} W_{\max}(B_i)\right)$$
-
-$$W_{\max}(\text{route}(B_1, \dots, B_k)) = \max\!\left(W_{\max}(\text{pred}),\; \max_{1 \le i \le k} W_{\max}(B_i)\right)$$
-
-Consequently, `frontier_for<Graph>` allocates a fixed `std::array<frontier_task, W_max>` on the stack with zero dynamic memory and zero risk of queue overflow under the single-wave-in-flight contract.
-
-### Zero-Byte Evaporation vs. Inline Trampoline
-
-`yield()` is not mandatory for causal semantics; it is an opt-in handoff point between the causal graph and the sequential host:
-
-- **Hostless Materialization (`Ctx == unbound`)**: When evaluated directly via `eval(graph)` or `materialize(graph, sink)`, every `yield_node` evaporates completely during template instantiation—adding zero bytes to the frame and compiling down to direct inlined calls.
-- **Hosted Materialization (`Ctx == frontier<Cap>*`)**: Each `yield_node` materializes an inline `yield_slot` inside the static graph frame. Upon arrival, `push` parks in-flight values into the slot, enqueues a `{resume_thunk, this}` pair (two pointers) into `frontier`, and unwinds the C++ call stack immediately.
-
-Compared against stackful fibers (full register-file save/restore and dedicated stacks) or general stackless coroutines (frame allocation unless elided by HALO), stepping a static `waveduct` frontier requires only an indirect function call into a pre-anchored address—enabling soft real-time step budgets (`step_n`), equal-phase lock-step advancement (`step_phase`), and deterministic SplitMix64 chaos replay (`seed_policy`) within both bare-metal firmware and `consteval` unit proofs.
+- Resolves `DestDomain = SrcDomain` with `evaporate_same_domain = false`, `Cap = 1`, `single_thread` policy (zero atomics), and suppressed doorbell notifications.
+- Marks `has_cut == true`, so `eval` statically rejects graphs containing `yield()` and requires `make_board` materialization.
+- Because `ExtractUriSet` records `TypeLists<DownList, SelfList>` (post-order DFS), downstream `yield()` cuts precede upstream `yield()` cuts inside `RWHeadCert::conduct`. Consequently, stepping a multi-stage micro-stepped lane naturally obeys **reverse-topological draining**: an in-flight wave advances through its remaining downstream micro-steps before upstream stages pull the next wave forward.

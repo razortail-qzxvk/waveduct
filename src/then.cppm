@@ -3,105 +3,168 @@
 //===----------------------------------------------------------------------===//
 
 export module waveduct:then;
-
 import std;
-import :core;
 
-export namespace waveduct {
+// Linear causal morphism (`then`), execution domain tags (`Domain` / `Duct`),
+// and dual compile-time wiring hooks (`chain`, `couple_duct`, `materialize`, `has_cut`).
 
-// ============================================================================
-// Linear Causal Transformation Node: `then`
-// - Uses `[[no_unique_address]]` to eliminate empty callable/port overhead.
-// - `materialize` returns a prvalue directly, preserving guaranteed copy elision
-//   when wrapping immovable upstream or downstream frames.
-// - `push` operates on lvalue node references in-place with stable addresses.
-// ============================================================================
+namespace waveduct {
 
-template <typename Fn, typename Pred = unbound, typename Succ = unbound>
-struct then_node {
+struct Unbound {};
+
+// Left-associated AST node: stores only `pred` so `(a | b) | c` and `a | (b | c)`
+// normalize to the exact same C++ type without carrying a `Succ` parameter.
+template <typename Fn, typename Pred = Unbound>
+struct ThenNode {
   [[no_unique_address]] Fn fn;
   [[no_unique_address]] Pred pred{};
-  [[no_unique_address]] Succ succ{};
 };
 
-template <typename T>
-inline constexpr bool is_unbound_then_v = false;
-template <typename Fn, typename Pred>
-inline constexpr bool is_unbound_then_v<then_node<Fn, Pred, unbound>> = true;
-
-template <typename Fn>
-constexpr auto then(Fn&& fn) {
-  return then_node<std::decay_t<Fn>>{std::forward<Fn>(fn)};
+export template <typename Fn>
+constexpr auto then(Fn fn) {
+  return ThenNode{fn};
 }
 
-template <typename Pred, typename Fn>
-constexpr auto then(Pred&& pred, Fn&& fn) {
-  return std::forward<Pred>(pred) | then(std::forward<Fn>(fn));
+template <typename NewPred>
+constexpr auto left_associate(Unbound, NewPred pred) {
+  return pred;
+}
+template <typename OldPred, typename NewPred>
+constexpr auto left_associate(OldPred old_pred, NewPred pred) {
+  return chain(old_pred, pred);
+}
+export template <typename Fn, typename OldPred, typename NewPred>
+constexpr auto chain(ThenNode<Fn, OldPred> curr, NewPred pred) {
+  return ThenNode{curr.fn, left_associate(curr.pred, pred)};
+}
+export constexpr auto operator|(auto pred, auto curr)
+  requires requires { chain(curr, pred); }
+{
+  return chain(curr, pred);
 }
 
-// Forward chaining (`Pred -> Curr`), valid prior to downstream materialization (`Succ == unbound`).
-template <typename PredArg, typename Curr>
-  requires is_unbound_then_v<std::remove_cvref_t<Curr>>
-constexpr auto chain(PredArg&& pred, Curr&& curr) {
-  using fn_t = decltype(curr.fn);
-  using old_pred_t = decltype(curr.pred);
-  if constexpr (std::same_as<old_pred_t, unbound>) {
-    using new_pred_t = std::remove_cvref_t<PredArg>;
-    return then_node<fn_t, new_pred_t, unbound>{std::forward_like<Curr>(curr.fn), std::forward<PredArg>(pred), unbound{}};
-  } else {
-    auto next_pred = chain(std::forward<PredArg>(pred), std::forward_like<Curr>(curr.pred));
-    return then_node<fn_t, decltype(next_pred), unbound>{std::forward_like<Curr>(curr.fn), std::move(next_pred), unbound{}};
-  }
+export template <typename Pred, typename Fn>
+constexpr auto then(Pred pred, Fn fn) {
+  return pred | then(fn);
 }
 
-// Backward materialization (`Curr <- Succ`), folding downstream continuations toward the entry port.
-template <typename Curr, typename SuccArg, typename InSig, typename Ctx>
-  requires is_unbound_then_v<std::remove_cvref_t<Curr>>
-constexpr auto materialize(Curr&& curr, SuccArg&& succ, InSig in_sig, Ctx ctx) {
-  using fn_t = decltype(curr.fn);
-  using old_pred_t = decltype(curr.pred);
-  using bound_t = then_node<fn_t, unbound, std::remove_cvref_t<SuccArg>>;
-  if constexpr (std::same_as<old_pred_t, unbound>) {
-    return bound_t{std::forward_like<Curr>(curr.fn), unbound{}, std::forward<SuccArg>(succ)};
-  } else {
-    return materialize(std::forward_like<Curr>(curr.pred), bound_t{std::forward_like<Curr>(curr.fn), unbound{}, std::forward<SuccArg>(succ)}, in_sig, ctx);
-  }
-}
+// Physical execution context descriptor (`core`, `thread`/ISR id, optional doorbell `notify`)
+// paired with a logical cooperative `LaneId` (`Domain::lane<Id>`) on the same thread.
+export struct DomainDesc {
+  unsigned core = 0;
+  unsigned thread = 0;
+  void (*notify)() noexcept = nullptr;
+};
+export template <DomainDesc Desc, unsigned LaneId = 0>
+struct Domain {
+  static constexpr DomainDesc desc = Desc;
+  static constexpr unsigned lane_id = LaneId;
 
-template <typename Fn, typename... Args>
+  template <unsigned Id>
+  using lane = Domain<Desc, Id>;
+};
+
+export template <typename T>
+constexpr bool is_domain_v = false;
+export template <DomainDesc Desc, unsigned LaneId>
+constexpr bool is_domain_v<Domain<Desc, LaneId>> = true;
+export template <typename T>
+concept ValidDomain = is_domain_v<T>;
+
+// Type-level duct signature `std::type_identity<Domain(Args...)>`, coupling the
+// active execution domain with the in-flight value parameter pack.
+export template <typename T>
+constexpr bool is_duct_v = false;
+export template <typename D, typename... Args>
+  requires ValidDomain<D>
+constexpr bool is_duct_v<std::type_identity<D(Args...)>> = true;
+export template <typename T>
+concept ValidDuct = is_duct_v<T>;
+export template <typename Duct, typename... CallArgs>
+concept DuctAccepts = ValidDuct<Duct> && std::invocable<typename Duct::type*, CallArgs...>;
+
+// Compile-time duct coupling: walks back to the entry `Unbound` port and propagates
+// `Domain(Args...)` forward; `void` returns eliminate to `D()`, while lvalue references are preserved.
+template <typename Fn, typename D, typename... Args>
   requires std::invocable<Fn&, Args...>
-constexpr auto then_map_sig(sig<void(Args...)>) {
+constexpr auto then_duct(std::type_identity<D(Args...)>) {
   using R = std::invoke_result_t<Fn&, Args...>;
   if constexpr (std::is_void_v<R>) {
-    return sig<void()>{};
+    return std::type_identity<D()>{};
   } else {
-    return sig<void(std::decay_t<R>)>{};
+    return std::type_identity<D(std::conditional_t<std::is_lvalue_reference_v<R>, R, std::decay_t<R>>)>{};
   }
 }
-
-template <typename Fn, typename Pred, typename Succ, typename InSig>
-constexpr auto transfer_sig(const then_node<Fn, Pred, Succ>& curr, InSig in_sig) {
-  if constexpr (std::same_as<Pred, unbound>) {
-    return then_map_sig<Fn>(in_sig);
-  } else {
-    return then_map_sig<Fn>(transfer_sig(curr.pred, in_sig));
+export template <ValidDuct PreprocessInDuct>
+constexpr PreprocessInDuct pred_duct(const Unbound&, PreprocessInDuct d) noexcept {
+  return d;
+}
+export template <typename Pred, ValidDuct PreprocessInDuct>
+  requires(!std::same_as<Pred, Unbound>) && requires(const Pred& p, PreprocessInDuct d) {
+    { couple_duct(p, d) } -> ValidDuct;
   }
+constexpr auto pred_duct(const Pred& p, PreprocessInDuct d) {
+  return couple_duct(p, d);
+}
+export template <typename Fn, typename Pred, ValidDuct PreprocessInDuct>
+  requires requires(const Pred& p, PreprocessInDuct d) { then_duct<Fn>(pred_duct(p, d)); }
+constexpr auto couple_duct(const ThenNode<Fn, Pred>& curr, PreprocessInDuct preprocess_in_duct) {
+  return then_duct<Fn>(pred_duct(curr.pred, preprocess_in_duct));
+}
+export template <typename Pred, ValidDuct PreprocessInDuct>
+using PredDuct = decltype(pred_duct(std::declval<const Pred&>(), PreprocessInDuct{}));
+export template <typename Node, ValidDuct PreprocessInDuct>
+using CoupledDuct = decltype(couple_duct(std::declval<const Node&>(), PreprocessInDuct{}));
+export template <typename Node, typename PreprocessInDuct>
+concept CanCouple = requires(const Node& n, PreprocessInDuct d) {
+  { couple_duct(n, d) } -> ValidDuct;
+};
+
+// Backward prvalue materialization: passes a `MakeSucc` factory closure upstream so
+// nested frames construct directly in place via C++17 guaranteed copy elision.
+template <typename Fn, typename Succ>
+struct ThenFrame {
+  [[no_unique_address]] Fn fn;
+  [[no_unique_address]] Succ downstream;
+};
+struct EndSink {
+  constexpr EndSink operator()() const noexcept { return {}; }
+};
+export template <typename Fn, typename MakeSucc, ValidDuct InDuct>
+constexpr auto materialize(ThenNode<Fn, Unbound> curr, MakeSucc make_succ, InDuct) {
+  return ThenFrame{curr.fn, make_succ()};
+}
+export template <typename Fn, typename Pred, typename MakeSucc, ValidDuct PreprocessInDuct>
+constexpr auto materialize(ThenNode<Fn, Pred> curr, MakeSucc make_succ, PreprocessInDuct preprocess_in_duct) {
+  return materialize(curr.pred, [fn = curr.fn, make_succ] { return ThenFrame{fn, make_succ()}; }, preprocess_in_duct);
 }
 
-template <typename Fn, typename Pred, typename Succ>
-consteval auto max_frontier(const then_node<Fn, Pred, Succ>&) {
-  return size_tag<max_frontier_v<Pred>>{};
-}
-
-template <typename Fn, typename Pred, typename Succ, typename... Args>
-  requires(!std::same_as<Succ, unbound>)
-constexpr void push(then_node<Fn, Pred, Succ>& curr, Args&&... args) {
+export template <typename... Args>
+constexpr void push(EndSink&, Args&&...) noexcept {}
+export template <typename Fn, typename Succ, typename... Args>
+constexpr void push(ThenFrame<Fn, Succ>& frame, Args&&... args) {
   if constexpr (std::is_void_v<std::invoke_result_t<Fn&, Args...>>) {
-    curr.fn(std::forward<Args>(args)...);
-    push(curr.succ);
+    frame.fn(std::forward<Args>(args)...);
+    push(frame.downstream);
   } else {
-    push(curr.succ, curr.fn(std::forward<Args>(args)...));
+    push(frame.downstream, frame.fn(std::forward<Args>(args)...));
   }
+}
+
+// Static cut query (`has_cut`): true iff any node in the subgraph materializes an
+// execution/register cut (cross-domain `to` or intra-domain `yield`).
+template <ValidDuct PreprocessInDuct>
+consteval bool pred_has_cut(std::type_identity<Unbound>, PreprocessInDuct) noexcept {
+  return false;
+}
+template <typename Pred, ValidDuct PreprocessInDuct>
+  requires(!std::same_as<Pred, Unbound>) && requires(PreprocessInDuct d) { { has_cut(std::type_identity<Pred>{}, d) } -> std::same_as<bool>; }
+consteval bool pred_has_cut(std::type_identity<Pred>, PreprocessInDuct d) noexcept {
+  return has_cut(std::type_identity<Pred>{}, d);
+}
+export template <typename Fn, typename Pred, ValidDuct PreprocessInDuct>
+consteval bool has_cut(std::type_identity<ThenNode<Fn, Pred>>, PreprocessInDuct preprocess_in_duct) noexcept {
+  return pred_has_cut(std::type_identity<Pred>{}, preprocess_in_duct);
 }
 
 } // namespace waveduct

@@ -7,22 +7,24 @@
 [![License](https://img.shields.io/badge/License-Apache--2.0%20WITH%20LLVM--exception-blue.svg)](LICENSE)
 [![Standard](https://img.shields.io/badge/C%2B%2B-26%20Modules-00599C.svg)](#toolchain-baseline--build)
 
-`waveduct` is a C++26 module library that materializes **Single-Entry Single-Exit (SESE) causal dataflow graphs** into zero-allocation, address-stable **"static software circuit boards"**, paired with an optional stack-resident wavefront stepper (`frontier`) for soft real-time slicing and deterministic chaos simulation.
+`waveduct` is a C++26 module library that materializes **domain-typed Single-Entry Single-Exit (SESE) causal dataflow graphs** into zero-allocation, address-stable **"static software circuit boards"** (`Board`), backed by topology-deduced hardware SPSC registers (`ShiftRegister`, `TripleBuffer`), linear domain capability tokens (`RWHeadCert`), and cooperative multi-lane quota multiplexers (`RWHead`).
 
-Inspired by exploration around WG21 P2300 (`std::execution`), `waveduct` serves a deliberately narrower problem domain. Mainstream general-purpose execution frameworks address server, HPC, and GPU workloads where dynamic dispatch, exception propagation, and runtime cancellation tokens are essential requirements. `waveduct` targets industrial control and high-reliability embedded software—where worst-case execution time (WCET), zero heap usage, fixed memory topology, and bit-exact host-to-target simulation isomorphism take precedence over dynamic generality.
+Inspired by exploration around WG21 P2300 (`std::execution`), `waveduct` targets a deliberately narrower engineering domain: bare-metal control loops, RTOS firmware, and heterogeneous multi-core (AMP/SMP) embedded systems—where worst-case execution time (WCET), zero heap usage, explicit hardware synchronization costs, and `consteval` multithreaded chaos verification take precedence over runtime dynamic generality.
+
+> **Branch Note**: `master` tracks the `v0.2+` domain-typed `Board` architecture. The finalized `v0.1.x` single-core `frontier` stepper kernel (supporting non-trivially-destructible payloads across `when`/`yield`) is archived on the [`v0.1`](https://github.com/razortail-qzxvk/waveduct/tree/v0.1) branch (`v0.1.2`).
 
 ---
 
 ## Engineering Contracts & Non-Goals
 
-To achieve compile-time and cycle-level determinism, `waveduct` enforces strict architectural contracts:
+To guarantee compile-time and cycle-level determinism, `waveduct` enforces strict architectural contracts:
 
-- **Driven by Industrial Control Practice**: Evolution is guided by concrete bare-metal, RTOS, and heterogeneous control workloads rather than general-purpose feature requests.
-- **Static Topology Contract**: Graph topology is welded at compile time via forward `chain` (`|`) and backward `materialize` passes. Runtime addition, removal, or rewiring of nodes is intentionally unsupported.
-- **Residency & Single-Wave Contract**: Materialized state frames (`when_frame`, `route_frame`) are non-movable and pinned in static or stack memory via C++17 guaranteed copy elision. A materialized board obeys a strict **single-wave-in-flight** invariant (a wave must drain completely before pushing the next wave). Closed admission sources (`admit`) have one-shot move semantics; resident multi-tick reuse must materialize an open-entry circuit (`unbound` entry) and feed payloads per tick via `push(board, args...)`.
-- **Concurrency vs. Parallelism Boundary**: Core primitives focus on single-core zero-overhead depth-first passthrough and cooperative wavefront interleaving—containing **zero atomic instructions and zero locks by default**. Cross-thread, ISR/DMA, and heterogeneous multi-core (AMP) links must enter and leave through explicit physical boundary nodes without imposing hidden synchronization taxes on the core graph.
-- **Exception & Toolchain Baseline**: Targeting embedded conventions where `-fno-exceptions` and `-fno-rtti` are standard, core state frames provide no exception-unwinding rollback machinery. `waveduct` tracks a modern LLVM baseline: **CMake 4.5+**, **Clang/LLVM 23+ C++26 Modules**, and **`import std;`** (isomorphic across host `llvm-mingw` UCRT and embedded Arm Toolchain for Embedded / ATfE 23.1 + `llvm-libc`).
-- **Pre-`v1.0` API Freedom**: Until the architecture completes full closed-loop field validation across bare-metal, RTOS, and heterogeneous AMP targets for `v1.0.0`, full freedom is retained to refactor public APIs for model purity.
+- **Driven by Industrial Control Practice**: Evolution is guided by real bare-metal, RTOS, and heterogeneous control workloads rather than general-purpose feature wishlists.
+- **Static Topology & SESE Domain Conservation**: Graph topology and execution domains (`std::type_identity<Domain(Args...)>`) are welded at compile time. `then`, `route`, and `when` strictly conserve `Domain` across SESE entry and exit; **`to` is the sole domain-crossing primitive**. Runtime graph mutation is intentionally unsupported.
+- **Zero-Move Residency & Explicit Register Policies**: `Board`, `WhenFrame`, `RouteFrame`, `ShiftRegister`, and `TripleBuffer` are non-movable and constructed in-place via C++17 guaranteed copy elision. Monochrome synchronous subgraphs compile down to direct calls with **zero atomic instructions and zero state bytes**; cross-domain `to` edges automatically deduce `single_thread` (non-atomic), `same_core` (`relaxed` + `atomic_signal_fence`, zero hardware bus barriers), or `cross_core` (`acquire`/`release` + 128-byte cache-line isolation).
+- **Kahn Backpressure vs. Overwrite Sampling**: `to<Dest, Cap>()` (`ShiftRegister`) enforces lossless Kahn Process Network backpressure paired with a 1-byte single-wave lock on enclosing async SESE regions. `to<Dest, TripleBuffer>()` explicitly exits Kahn semantics to provide wait-free latest-value overwrite for fast-producer $\gg$ slow-consumer sampling.
+- **Exception, Trap & Toolchain Baseline**: Built for `-fno-exceptions` and `-fno-rtti` environments with zero `<cstdlib>` `std::abort()` dependency. Contract violations (`TrapReason`) fail at compile time in `consteval` proofs, and at runtime invoke a mandatory user-defined `extern "C" void waveduct_trap_hook(waveduct::TrapReason) noexcept` before executing `__builtin_trap()`. Baseline: **CMake 4.5+**, **Clang/LLVM 23+ C++26 Modules**, and **`import std;`**.
+- **Pre-`v1.0` API Freedom**: Full freedom is retained prior to `v1.0.0` to refactor public APIs for architectural purity as field validation progresses across bare-metal, RTOS, and AMP targets.
 
 ---
 
@@ -32,54 +34,71 @@ To achieve compile-time and cycle-level determinism, `waveduct` enforces strict 
 import std;
 import waveduct;
 
-consteval bool verify_circuit() {
+// Mandatory link-time fault hook for runtime builds.
+extern "C" void waveduct_trap_hook(waveduct::TrapReason) noexcept {}
+
+using Isr50k   = waveduct::Domain<{.core = 0, .thread = 1}>;
+using MainLoop = waveduct::Domain<{.core = 0, .thread = 0}>;
+using DspCore1 = waveduct::Domain<{.core = 1}>;
+
+consteval bool verify_heterogeneous_board() {
   using namespace waveduct;
 
-  // 1-to-N-to-1 diamond SESE circuit with move-only payload and cooperative yield points.
-  auto make_circuit = [] {
-    return admit(std::make_unique<int>(10)) |
-           when(yield() | then([](const std::unique_ptr<int>& p) { return std::make_unique<int>(*p * 2); }),
-                yield() | then([](const std::unique_ptr<int>& p) { return *p + 12; })) |
-           route([](const std::unique_ptr<int>& a, int b) { return (*a + b >= 30) ? 0 : 1; },
-                 then([](std::unique_ptr<int> a, int b) { return *a + b + 10; }),
-                 then([](std::unique_ptr<int> a, int b) { return *a + b; }));
-  };
+  int out = 0;
+  auto board = make_board<std::type_identity<Isr50k(int)>>(
+      to<MainLoop, 2>() |
+      when(to<DspCore1>() | then([](int x) { return x * 3; }) | to<MainLoop>(),
+           yield()        | then([](int x) { return x + 2; })) |
+      route([](int a, int b) { return (a > b) ? 0 : 1; },
+            then([](int a, int b) { return a + b; }),
+            then([](int, int) { return -1; })) |
+      to<Isr50k>() |
+      then([&](int cmd) { out = cmd; }));
 
-  // Peak wavefront capacity W_max deduced at compile time: when(1, 1) -> 2, route -> max(2)
-  static_assert(max_frontier_v<decltype(make_circuit())> == 2);
+  // Exact compile-time accounting of active domains and materialized cut registers.
+  static_assert(decltype(board)::domain_count == 3);
+  static_assert(decltype(board)::to_node_count == 5);
 
-  // (1) Direct evaluation: `yield()` evaporates to 0 bytes at compile time.
-  if (eval(make_circuit()) != 42) return false;
+  // Bijective move-only capability tokens per domain.
+  auto [isr_cert, main_cert, dsp_cert] = board.bind_certs<Isr50k, MainLoop, DspCore1>();
+  isr_cert.admit(10); // (10 * 3) + (10 + 2) = 42
 
-  // (2) Seeded wavefront interleaving: deterministic chaos scheduling on a fixed stack runway.
-  return eval(make_circuit(), seed_policy{2026}) == 42;
+  while (main_cert.conduct() + dsp_cert.conduct() + isr_cert.conduct() > 0) {}
+  return out == 42;
 }
 
-static_assert(verify_circuit());
+static_assert(verify_heterogeneous_board());
 ```
 
 ---
 
-## Core Primitives & Verified Properties
+## Core Primitives & Physical Guarantees
 
 | Construct | Role | Physical & Type Guarantees |
 | :--- | :--- | :--- |
-| `a \| b` (`chain`) | Sequential morphism composition | Open subgraphs obey associativity `(a \| b) \| c == a \| (b \| c)` |
-| `then(fn)` | Linear causal transformation | Automatic `void` return unit elimination; `[[no_unique_address]]` layout |
-| `when(b0, b1, ...)` | SESE parallel fork-join & confluence | Unifies 1-to-N-to-1 diamond broadcast (`const T&` borrow, `0` `shared_ptr`) and multi-source join; $W_{\max} = \sum W_i$ |
-| `route(sel, b0, ...)` | SESE 1-of-N exclusive dispatch | Read-only selector borrow + move-only ownership passthrough; compile-time homogeneous exit check; $W_{\max} = \max W_i$ |
-| `yield()` | Wavefront suspension handoff | **0-byte compile-time evaporation** without a host; inline `yield_slot` when bound to a `frontier` |
-| `frontier_for<G...>` | Fixed-capacity stack runway | `std::array<frontier_task, W_max>` (`0` heap); driven via `step_n`, `step_phase`, or `drain` with `fifo_policy`, `lifo_policy`, or SplitMix64 `seed_policy` |
-| `admit` / `commit` / `eval` | Host $\leftrightarrow$ dataflow boundaries | Full `constexpr` / `consteval` evaluation for compile-time formal proofs |
+| `Domain<Desc, LaneId>` | Execution topology tag | Encodes `.core`, `.thread`, optional `.notify` doorbell, and `Domain::lane<Id>` |
+| `a \| b` (`chain`) | Left-associated composition | `(a \| b) \| c` and `a \| (b \| c)` normalize to identical C++ types |
+| `then(fn)` | Linear causal morphism | Conserves `Domain`; `void` unit elimination; preserves `T&` |
+| `when(b0, b1, ...)` | SESE parallel fork-join | Conserves `Domain`; `const T&` borrow; `0 B` state when sync, `1 B` `pending` when async |
+| `route` / `match` | SESE 1-of-N exclusive dispatch | Conserves `Domain`; homogeneous exit check; `std::variant` unpacking via `match`; `0 B` sync / `1 B` `busy` async |
+| `to<Dest, Cap>()` | Kahn FIFO domain transition | Backed by `ShiftRegister` (`default_cap = 4`); **0-byte evaporation** when `Src == Dest`; deduces `single_thread` / `same_core` / `cross_core` |
+| `to<Dest, TripleBuffer>()` | Latest-overwrite transition | Wait-free O(1) 3-slot mailbox; breaks upstream backpressure (`can_push() == true`); **exits Kahn semantics** |
+| `yield()` | Intra-domain micro-step cut | Non-evaporating 1-slot `single_thread` `ToFrame` (`0` atomics); reverse-topological draining |
+| `make_board` / `RWHeadCert` | Immovable board & capabilities | Compile-time post-order DAG DFS `Uri` extraction; bijective `bind_certs<Ds...>()` |
+| `make_rw_head<Quotas...>` | Same-thread lane multiplexer | Exact compile-time LCM strides; work-conserving cooldowns across same-thread non-entry lanes |
+| `eval<Domain>(g, args...)` | Monochrome direct evaluator | Statically restricted to cut-free graphs (`!has_cut`); full `constexpr` / `consteval` support |
+
+`shift_register` (`ShiftRegister`) and `triple_buffer` (`TripleBuffer`) are also exported as **standalone zero-dependency C++26 modules** (`import shift_register;`, `import triple_buffer;`) usable independently of the dataflow graph engine.
 
 ---
 
 ## Repository Layout
 
-- [`src/`](src/): Pure C++26 module interface (`waveduct`) and partitions (`:core`, `:frontier`, `:endpoints`, `:then`, `:when`, `:route`, `:yield`).
-- [`tests/self_test.cpp`](tests/self_test.cpp): `consteval` static proof suite paired with runtime execution for ASan/UBSan and `-fno-exceptions` verification.
-- [`examples/`](examples/): Deterministic seed interleaving trace ([`seed_interleaving.cpp`](examples/seed_interleaving.cpp)) and soft real-time multi-wave board reuse ([`reusable_board.cpp`](examples/reusable_board.cpp)).
-- [`docs/concurrency-model.md`](docs/concurrency-model.md): Architectural notes on dual sequential/causal models, compile-time dual wiring, and wavefront stepping mechanics.
+- [`src/`](src/): Standalone register modules ([`shift_register.cppm`](src/shift_register.cppm), [`triple_buffer.cppm`](src/triple_buffer.cppm)) and `waveduct` module partitions (`:extra`, `:then`, `:route`, `:when`, `:to`, `:eval`, `:super`).
+- [`tests/`](tests/): Standalone register proof suite ([`standalone_registers_test.cpp`](tests/standalone_registers_test.cpp)) and full `consteval` + runtime multithreaded/sanitizer self-test ([`self_test.cpp`](tests/self_test.cpp)).
+- [`examples/`](examples/): Heterogeneous ISR/MainLoop/DSP doorbell pipeline with `ShiftRegister` + `TripleBuffer` ([`heterogeneous_board.cpp`](examples/heterogeneous_board.cpp)) and single-core `RWHead` quota micro-stepping ([`quota_micro_stepping.cpp`](examples/quota_micro_stepping.cpp)).
+- [`docs/concurrency-model.md`](docs/concurrency-model.md): Architectural notes on the Node/Thread/Super dimensions, hardware register deduction, and Kahn vs. `TripleBuffer` boundaries.
+- [`docs/known-limitations.md`](docs/known-limitations.md): Important boundaries on out-of-band state coupling ("unauthorized cross-wiring"), passive `Board` vs. active `RWHead` admission, and `JoinSlot` reference lifetimes.
 
 ---
 
@@ -108,6 +127,7 @@ Additional presets are provided in [`CMakePresets.json`](CMakePresets.json) for 
 # Host project requires CMAKE_CXX_STANDARD >= 26 and CMAKE_CXX_MODULE_STD ON
 add_subdirectory(waveduct)
 target_link_libraries(your_target PRIVATE waveduct::waveduct)
+# Exposes `import waveduct;`, `import shift_register;`, and `import triple_buffer;`
 ```
 
 ---
