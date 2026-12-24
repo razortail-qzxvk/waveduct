@@ -135,45 +135,66 @@ template <typename T>
 struct eval_runner<void(T)> {
   template <typename Graph>
   static constexpr T run(Graph&& graph) {
-    std::optional<T> res{};
+    std::optional<typename slot_arg_box<T>::stored_t> res{};
     auto root = materialize(std::forward<Graph>(graph),
-                            commit([&](auto&& v) { res.emplace(std::forward<decltype(v)>(v)); }));
+                            commit([&](auto&& v) { res.emplace(slot_arg_box<T>::pack(std::forward<decltype(v)>(v))); }));
     push(root);
-    return std::move(*res);
+    return slot_arg_box<T>::unpack(*res);
   }
   template <typename Graph, typename Policy>
   static constexpr T run_on(Graph&& graph, Policy&& policy) {
-    std::optional<T> res{};
+    std::optional<typename slot_arg_box<T>::stored_t> res{};
     frontier_for<Graph> f{};
     auto root = materialize(std::forward<Graph>(graph),
-                            commit([&](auto&& v) { res.emplace(std::forward<decltype(v)>(v)); }),
+                            commit([&](auto&& v) { res.emplace(slot_arg_box<T>::pack(std::forward<decltype(v)>(v))); }),
                             &f);
     push(root);
     drain(f, std::forward<Policy>(policy));
-    return std::move(*res);
+    return slot_arg_box<T>::unpack(*res);
   }
 };
 
 template <typename T0, typename T1, typename... Ts>
 struct eval_runner<void(T0, T1, Ts...)> {
+  using packed_t = std::tuple<typename slot_arg_box<T0>::stored_t,
+                              typename slot_arg_box<T1>::stored_t,
+                              typename slot_arg_box<Ts>::stored_t...>;
+
+  static constexpr std::tuple<T0, T1, Ts...> unpack_all(packed_t& p) {
+    return [&]<std::size_t... Is>(std::index_sequence<Is...>) {
+      return std::tuple<T0, T1, Ts...>(
+          slot_arg_box<T0>::unpack(std::get<0>(p)),
+          slot_arg_box<T1>::unpack(std::get<1>(p)),
+          slot_arg_box<Ts>::unpack(std::get<Is + 2>(p))...);
+    }(std::index_sequence_for<Ts...>{});
+  }
+
   template <typename Graph>
   static constexpr std::tuple<T0, T1, Ts...> run(Graph&& graph) {
-    std::optional<std::tuple<T0, T1, Ts...>> res{};
+    std::optional<packed_t> res{};
     auto root = materialize(std::forward<Graph>(graph),
-                            commit([&](auto&&... vs) { res.emplace(std::forward<decltype(vs)>(vs)...); }));
+                            commit([&](auto&& v0, auto&& v1, auto&&... vs) {
+                              res.emplace(slot_arg_box<T0>::pack(std::forward<decltype(v0)>(v0)),
+                                          slot_arg_box<T1>::pack(std::forward<decltype(v1)>(v1)),
+                                          slot_arg_box<Ts>::pack(std::forward<decltype(vs)>(vs))...);
+                            }));
     push(root);
-    return std::move(*res);
+    return unpack_all(*res);
   }
   template <typename Graph, typename Policy>
   static constexpr std::tuple<T0, T1, Ts...> run_on(Graph&& graph, Policy&& policy) {
-    std::optional<std::tuple<T0, T1, Ts...>> res{};
+    std::optional<packed_t> res{};
     frontier_for<Graph> f{};
     auto root = materialize(std::forward<Graph>(graph),
-                            commit([&](auto&&... vs) { res.emplace(std::forward<decltype(vs)>(vs)...); }),
+                            commit([&](auto&& v0, auto&& v1, auto&&... vs) {
+                              res.emplace(slot_arg_box<T0>::pack(std::forward<decltype(v0)>(v0)),
+                                          slot_arg_box<T1>::pack(std::forward<decltype(v1)>(v1)),
+                                          slot_arg_box<Ts>::pack(std::forward<decltype(vs)>(vs))...);
+                            }),
                             &f);
     push(root);
     drain(f, std::forward<Policy>(policy));
-    return std::move(*res);
+    return unpack_all(*res);
   }
 };
 

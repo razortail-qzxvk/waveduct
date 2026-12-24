@@ -12,25 +12,40 @@ import :frontier;
 export namespace waveduct {
 
 // ============================================================================
-// 1. Wavefront Suspension Slot: `yield_slot`
-// - Parks value payloads by move; parks borrowed lvalue references (`U&`) as
-//   pointers (`U*`) without copying.
+// 1. Wavefront Suspension Slot & Compile-Time Payload Size Fuse: `yield_slot`
+// - Parks value payloads by move; parks lvalue references (`U&`) as pointers (`U*`).
+// - Enforces `max_yield_slot_bytes` (`4 * sizeof(void*)`: 16 B on 32-bit MCUs,
+//   32 B on 64-bit hosts) at compile time to prevent silent static RAM bloat unless
+//   explicitly opted in via `allow_large_yield_v<T>`.
 // ============================================================================
 
-template <typename Arg>
-struct yield_arg_box {
-  using stored_t = std::remove_cvref_t<Arg>;
-  template <typename Src>
-  static constexpr stored_t pack(Src&& src) { return std::forward<Src>(src); }
-  static constexpr stored_t&& unpack(stored_t& s) noexcept { return std::move(s); }
-};
+inline constexpr std::size_t max_yield_slot_bytes = 4 * sizeof(void*);
 
-template <typename U>
-struct yield_arg_box<U&> {
-  using stored_t = U*;
-  static constexpr U* pack(U& ref) noexcept { return std::addressof(ref); }
-  static constexpr U& unpack(U*& ptr) noexcept { return *ptr; }
-};
+template <typename T>
+inline constexpr bool allow_large_yield_v = false;
+
+template <typename A>
+inline constexpr std::size_t unexempt_yield_arg_bytes_v =
+    allow_large_yield_v<std::remove_cvref_t<A>>
+        ? 0uz
+        : sizeof(typename slot_arg_box<A>::stored_t);
+
+template <typename... As>
+concept valid_yield_payload =
+    ((unexempt_yield_arg_bytes_v<As> + ... + 0uz) <= max_yield_slot_bytes);
+
+template <typename SigTag>
+inline constexpr bool is_valid_yield_sig_v = false;
+template <typename... As>
+inline constexpr bool is_valid_yield_sig_v<sig<void(As...)>> = valid_yield_payload<As...>;
+
+template <typename Pred, typename InSig>
+concept valid_yield_upstream =
+    (std::same_as<Pred, unbound> && is_valid_yield_sig_v<InSig>) ||
+    (!std::same_as<Pred, unbound> &&
+     requires(const Pred& p, InSig s) {
+       requires is_valid_yield_sig_v<decltype(transfer_sig(p, s))>;
+     });
 
 template <typename ArriveSigTag>
 struct yield_slot;
@@ -46,11 +61,15 @@ struct yield_slot<sig<void()>> {
 
 template <typename... As>
 struct yield_slot<sig<void(As...)>> {
-  std::optional<std::tuple<typename yield_arg_box<As>::stored_t...>> data{};
+  static_assert(valid_yield_payload<As...>,
+                "yield_slot payload exceeds max_yield_slot_bytes (4 * sizeof(void*)); "
+                "pass large workspaces by lvalue reference (T&) or specialize allow_large_yield_v<T>.");
+
+  std::optional<std::tuple<typename slot_arg_box<As>::stored_t...>> data{};
 
   template <typename... Bs>
   constexpr void park(Bs&&... bs) {
-    data.emplace(yield_arg_box<As>::pack(std::forward<Bs>(bs))...);
+    data.emplace(slot_arg_box<As>::pack(std::forward<Bs>(bs))...);
   }
 
   template <typename Succ>
@@ -58,7 +77,7 @@ struct yield_slot<sig<void(As...)>> {
     auto taken = std::move(*data);
     data.reset();
     [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-      push(succ, yield_arg_box<As>::unpack(std::get<Is>(taken))...);
+      push(succ, slot_arg_box<As>::unpack(std::get<Is>(taken))...);
     }(std::index_sequence_for<As...>{});
   }
 };
@@ -163,6 +182,7 @@ constexpr auto materialize(Curr&& curr, SuccArg&& succ, InSig in_sig, Ctx ctx) {
 }
 
 template <typename Pred, typename Succ, typename InSig>
+  requires valid_yield_upstream<Pred, InSig>
 constexpr auto transfer_sig(const yield_node<Pred, Succ>& curr, InSig in_sig) {
   if constexpr (std::same_as<Pred, unbound>) {
     return in_sig;

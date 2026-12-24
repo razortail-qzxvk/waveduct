@@ -21,7 +21,7 @@
 - **静态拓扑契约**：计算图拓扑在编译期通过正向串联（`chain` / `|`）与反向物化（`materialize`）焊死，刻意不支持运行期动态增删或重连节点。
 - **驻留与波次契约**：物化后的状态帧（`when_frame`、`route_frame`）显式禁用拷贝与移动，借助 C++17 强制拷贝消除直接原地锚定于栈或静态存储区。物化电路板遵循严格的**单波次在途不变量**（当前波次完全排空前，禁止重入推入下一波数据）；封口源节点（`admit`）为一次性移动语义，常驻跨拍复用须物化悬空开路拓扑（`unbound` 入口）并按拍调用 `push(board, args...)` 喂入载荷。
 - **并发与并行边界**：核心原语聚焦“单核零开销深度优先穿透 + 协作式确定性波前交错”，默认**不含任何原子指令与锁开销**；跨线程、中断/DMA（ISR）与异构核（AMP）通信必须通过显式定义的物理边界节点接入，绝不在核心图内混入隐式同步税。
-- **异常与工具链假设**：顺应高可靠嵌入式/工控工程惯例（通常开启 `-fno-exceptions` 与 `-fno-rtti`），核心状态帧不提供异常栈回滚兜底。明确采用前沿同构工具链基线：**CMake 4.5+**、**Clang/LLVM 23+ C++26 Modules** 与 **`import std;`**（宿主机 `llvm-mingw-ucrt-x86_64` 与高端嵌入式 ATfE 23.1 + `llvm-libc` 环境高度同构）。
+- **异常、安全陷阱与工具链假设**：顺应高可靠嵌入式/工控工程惯例（通常开启 `-fno-exceptions` 与 `-fno-rtti`），核心状态帧不提供异常栈回滚兜底，且彻底剔除 `<cstdlib>` `std::abort()` 依赖。契约违例（`trap_reason`）在 `consteval` 求值中直接触发编译期诊断；在运行期先调用强制由宿主/固件显式提供的 `extern "C" void waveduct_trap_hook(waveduct::trap_reason) noexcept` 安全停机钩子，再执行硬件陷阱指令 `__builtin_trap()`。明确采用前沿同构工具链基线：**CMake 4.5+**、**Clang/LLVM 23+ C++26 Modules** 与 **`import std;`**（宿主机 `llvm-mingw-ucrt-x86_64` 与高端嵌入式 ATfE 23.1 + `llvm-libc` 环境高度同构）。
 - **`v1.0` 前 API 重构自由**：在架构完成裸机、RTOS 与异构核三类现场的完整实战闭环并正式发布 `v1.0.0` 之前，保留为追求模型纯粹性而随时重构公开 API 的全部自由。
 
 ---
@@ -31,6 +31,9 @@
 ```cpp
 import std;
 import waveduct;
+
+// 运行期链接强制要求的板级安全故障钩子
+extern "C" void waveduct_trap_hook(waveduct::trap_reason) noexcept {}
 
 consteval bool verify_circuit() {
   using namespace waveduct;
@@ -65,10 +68,10 @@ static_assert(verify_circuit());
 | 原语 / 组件 | 职责定位 | 类型与内存保证 |
 | :--- | :--- | :--- |
 | `a \| b` (`chain`) | 顺序态射复合 | 悬空开路子图满足结合律 `(a \| b) \| c == a \| (b \| c)` |
-| `then(fn)` | 线性因果变换 | `void` 返回值自动作单位元消解；`[[no_unique_address]]` 零空成员膨胀 |
+| `then(fn)` | 线性因果变换 | `void` 返回值自动作单位元消解；保留左值引用 `T&` 单指针零拷贝穿透；`[[no_unique_address]]` 零空成员膨胀 |
 | `when(b0, b1, ...)` | SESE 并联扇出-汇合超节点 | 统一 1-to-N-to-1 菱形广播（`const T&` 帧内锚定借阅，零 `shared_ptr`）与多源合流；$W_{\max} = \sum W_i$ |
 | `route(sel, b0, ...)` | SESE 1-of-N 排他分流超节点 | 选择器只读借阅 + Move-only 所有权直传；编译期强制同构出口校验；$W_{\max} = \max W_i$ |
-| `yield()` | 波前协作让出节点 | 无宿主物化时**编译期零字节蒸发**；绑定 `frontier` 时内联 `yield_slot` |
+| `yield()` | 波前协作让出节点 | 无宿主物化时**编译期零字节蒸发**；绑定 `frontier` 时内联 `yield_slot`（`T&` 坍缩为单指针驻留，内置 `4 * sizeof(void*)` 值载荷熔断器） |
 | `frontier_for<G...>` | 编译期定长栈上波前跑道 | `std::array<frontier_task, W_max>`（0 堆分配）；支持 `step_n`、`step_phase`、`drain` 及 `fifo` / `lifo` / SplitMix64 `seed_policy` |
 | `admit` / `commit` / `eval` | 宿主 $\leftrightarrow$ 数据流边界 | 全链路支持 `constexpr` / `consteval` 编译期形式化静态自检 |
 

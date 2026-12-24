@@ -68,6 +68,10 @@ constexpr auto materialize(Curr&& curr, SuccArg&& succ, InSig in_sig, Ctx ctx) {
   }
 }
 
+// Preserves lvalue references (`R&`) for zero-copy workspace threading while decaying values/rvalues.
+template <typename R>
+using then_out_t = std::conditional_t<std::is_lvalue_reference_v<R>, R, std::decay_t<R>>;
+
 template <typename Fn, typename... Args>
   requires std::invocable<Fn&, Args...>
 constexpr auto then_map_sig(sig<void(Args...)>) {
@@ -75,11 +79,19 @@ constexpr auto then_map_sig(sig<void(Args...)>) {
   if constexpr (std::is_void_v<R>) {
     return sig<void()>{};
   } else {
-    return sig<void(std::decay_t<R>)>{};
+    return sig<void(then_out_t<R>)>{};
   }
 }
 
+template <typename Fn, typename Pred, typename InSig>
+concept valid_then_sig =
+    (std::same_as<Pred, unbound> && requires(InSig s) { then_map_sig<Fn>(s); }) ||
+    (!std::same_as<Pred, unbound> && requires(const Pred& p, InSig s) {
+      then_map_sig<Fn>(transfer_sig(p, s));
+    });
+
 template <typename Fn, typename Pred, typename Succ, typename InSig>
+  requires valid_then_sig<Fn, Pred, InSig>
 constexpr auto transfer_sig(const then_node<Fn, Pred, Succ>& curr, InSig in_sig) {
   if constexpr (std::same_as<Pred, unbound>) {
     return then_map_sig<Fn>(in_sig);

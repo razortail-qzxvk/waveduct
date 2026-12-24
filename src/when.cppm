@@ -98,9 +98,11 @@ struct join_slot<void()> {
 };
 template <typename... Ts>
 struct join_slot<void(Ts...)> {
-  std::optional<std::tuple<std::decay_t<Ts>...>> data{};
+  std::optional<std::tuple<typename slot_arg_box<Ts>::stored_t...>> data{};
   template <typename... Args>
-  constexpr void store(Args&&... args) { data.emplace(std::forward<Args>(args)...); }
+  constexpr void store(Args&&... args) {
+    data.emplace(slot_arg_box<Ts>::pack(std::forward<Args>(args))...);
+  }
   constexpr auto take_refs() noexcept {
     return std::apply([](auto&... xs) { return std::forward_as_tuple(std::move(xs)...); }, *data);
   }
@@ -163,6 +165,7 @@ struct when_frame<InSig, Ctx, Pred, Succ, std::index_sequence<Is...>, Subs...> {
   using upstream_t = typename decltype(deduce_upstream<Pred>())::type;
   using branches_t = product_type<decltype(materialize(std::declval<Subs>(), join_port<when_frame, Is>{nullptr}, fork_sig_tag{}, std::declval<Ctx>()))...>;
   using join_slots_t = product_type<join_slot<transfer_sig_t<Subs, fork_sig_tag>>...>;
+  using out_sig_tag = decltype(join_sig(sig<transfer_sig_t<Subs, fork_sig_tag>>{}...));
 
   [[no_unique_address]] upstream_t upstream;
   [[no_unique_address]] branches_t branches;
@@ -217,11 +220,12 @@ constexpr void join_arrive(when_frame<InSig, Ctx, Pred, Succ, std::index_sequenc
       std::tuple_cat(frame.join_slots.template get<Is>().take_refs()...));
   frame.fork_ctx.reset();
   (frame.join_slots.template get<Is>().reset(), ...);
-  std::apply(
-      [&](auto&... outs) {
-        push(frame.downstream, std::move(outs)...);
-      },
-      flat_vals);
+  using out_sig_tag = typename std::remove_reference_t<decltype(frame)>::out_sig_tag;
+  [&]<typename... OutTs>(sig<void(OutTs...)>) {
+    [&]<std::size_t... Ks>(std::index_sequence<Ks...>) {
+      push(frame.downstream, slot_arg_box<OutTs>::unpack(std::get<Ks>(flat_vals))...);
+    }(std::index_sequence_for<OutTs...>{});
+  }(out_sig_tag{});
 }
 
 template <typename InSig,
@@ -327,6 +331,12 @@ constexpr auto chain(PredArg&& pred, Curr&& curr) {
 }
 
 template <std::size_t... Is, typename... Subs, typename Pred, typename Succ, typename InSig>
+  requires ((std::same_as<Pred, unbound> && requires {
+               join_sig(transfer_sig(std::declval<const Subs&>(), fork_sig(InSig{}))...);
+             }) ||
+            (!std::same_as<Pred, unbound> && requires(const Pred& p, InSig s) {
+               join_sig(transfer_sig(std::declval<const Subs&>(), fork_sig(transfer_sig(p, s)))...);
+             }))
 constexpr auto transfer_sig(
     const when_node<product_box<std::index_sequence<Is...>, Subs...>, Pred, Succ>& curr,
     InSig in_sig) {

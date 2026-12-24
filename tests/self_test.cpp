@@ -5,6 +5,8 @@
 import std;
 import waveduct;
 
+extern "C" void waveduct_trap_hook(waveduct::trap_reason) noexcept {}
+
 namespace {
 
 using namespace waveduct;
@@ -328,6 +330,96 @@ constexpr bool test_when_slot_reset_and_tail_reentry() {
   return true;
 }
 
+struct waived_large_blob {
+  std::array<int, 16> words{};
+};
+
+} // namespace
+
+template <>
+inline constexpr bool waveduct::allow_large_yield_v<waived_large_blob> = true;
+
+namespace {
+
+// 13. Compile-time `yield_slot` payload fuse (`max_yield_slot_bytes`) and zero-copy `T&` workspace passthrough
+constexpr bool test_yield_payload_fuse_and_zero_copy_workspace() {
+  using raw_large_t = std::array<int, 50>; // 200 B > max_yield_slot_bytes (16 B / 32 B)
+
+  // (a) Oversized value payloads across `yield()` are rejected during signature deduction
+  auto bad_by_val = admit(raw_large_t{}) | yield() | then([](const raw_large_t& a) { return a[0]; });
+  if (has_valid_sig<decltype(bad_by_val)>) return false;
+
+  // (b) Explicit opt-in via `allow_large_yield_v<T>` permits value parking across `yield()`
+  waived_large_blob blob{};
+  blob.words[0] = 40;
+  blob.words[15] = 2;
+  auto ok_waived = admit(blob) | yield() | then([](const waived_large_blob& b) { return b.words[0] + b.words[15]; });
+  if (!has_valid_sig<decltype(ok_waived)>) return false;
+  if (eval(std::move(ok_waived), fifo_policy{}) != 42) return false;
+
+  // (c) Non-copyable, non-movable 200 B workspace threaded as `T&` (single pointer) across `yield | route | when`
+  struct immovable_workspace {
+    std::array<int, 50> samples{};
+    int accum{0};
+
+    constexpr immovable_workspace() = default;
+    immovable_workspace(const immovable_workspace&) = delete;
+    immovable_workspace(immovable_workspace&&) = delete;
+    immovable_workspace& operator=(const immovable_workspace&) = delete;
+    immovable_workspace& operator=(immovable_workspace&&) = delete;
+  };
+
+  auto pipeline =
+      yield() |
+      then([](immovable_workspace& ws) -> immovable_workspace& {
+        ws.samples[0] = 10;
+        ws.samples[49] = 11;
+        return ws;
+      }) |
+      yield() |
+      route(
+          [](const immovable_workspace& ws) { return ws.samples[0] == 10 ? 0 : 1; },
+          then([](immovable_workspace& ws) -> immovable_workspace& {
+            ws.accum = ws.samples[0] + ws.samples[49]; // 21
+            return ws;
+          }),
+          then([](immovable_workspace& ws) -> immovable_workspace& {
+            ws.accum = -1;
+            return ws;
+          })) |
+      yield() |
+      when(yield() | then([](const immovable_workspace& ws) -> const immovable_workspace& { return ws; }),
+           yield() | then([](const immovable_workspace& ws) { return ws.accum; })) |
+      yield() |
+      then([](const immovable_workspace& ws_ref, int snapshot) {
+        return ws_ref.accum + snapshot; // 21 + 21 = 42
+      });
+
+  immovable_workspace ws{};
+  frontier_for<decltype(pipeline)> f{};
+  int final_out = 0;
+  auto board = materialize(
+      std::move(pipeline),
+      commit([&](int v) { final_out = v; }),
+      sig<void(immovable_workspace&)>{},
+      &f);
+
+  push(board, ws);
+  drain(f, seed_policy{2026});
+  if (final_out != 42 || ws.accum != 21) return false;
+
+  // (d) Direct & frontier `eval` preserving lvalue reference outputs (`T&` and `std::tuple<int, T&>`)
+  int anchor = 10;
+  int& ref_out = eval(yield() | then([&]() -> int& { return anchor += 5; }), fifo_policy{});
+  ref_out += 7; // anchor = 22
+  auto [delta, tup_ref] = eval(
+      when(yield() | then([] { return 20; }),
+           yield() | then([&]() -> int& { return anchor; })),
+      seed_policy{7});
+  tup_ref += delta;
+  return anchor == 42;
+}
+
 // Compile-time formal proofs (`consteval` evaluation)
 static_assert(test_linear_and_associativity());
 static_assert(test_multi_source_when());
@@ -341,12 +433,19 @@ static_assert(test_compile_time_max_frontier());
 static_assert(test_frontier_interleaving_and_seed_determinism());
 static_assert(test_reusable_board_and_move_only_yield());
 static_assert(test_when_slot_reset_and_tail_reentry());
+static_assert(test_yield_payload_fuse_and_zero_copy_workspace());
 
 } // namespace
 
 int main() {
+  const auto custom_cb = +[](waveduct::trap_reason) noexcept {};
+  const auto prev_cb = waveduct::set_trap_handler(custom_cb);
+  const bool handler_ok = (prev_cb == nullptr) && (waveduct::get_trap_handler() == custom_cb);
+  waveduct::set_trap_handler(prev_cb);
+
   // Execute runtime counterparts as well so ASan/UBSan and `-fno-exceptions` builds verify codegen.
   const bool ok =
+      handler_ok &&
       test_linear_and_associativity() &&
       test_multi_source_when() &&
       test_diamond_when() &&
@@ -357,7 +456,8 @@ int main() {
       test_route_homogeneity_constraint() &&
       test_frontier_interleaving_and_seed_determinism() &&
       test_reusable_board_and_move_only_yield() &&
-      test_when_slot_reset_and_tail_reentry();
+      test_when_slot_reset_and_tail_reentry() &&
+      test_yield_payload_fuse_and_zero_copy_workspace();
 
   return ok ? 0 : 1;
 }

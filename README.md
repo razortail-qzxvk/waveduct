@@ -21,7 +21,7 @@ To achieve compile-time and cycle-level determinism, `waveduct` enforces strict 
 - **Static Topology Contract**: Graph topology is welded at compile time via forward `chain` (`|`) and backward `materialize` passes. Runtime addition, removal, or rewiring of nodes is intentionally unsupported.
 - **Residency & Single-Wave Contract**: Materialized state frames (`when_frame`, `route_frame`) are non-movable and pinned in static or stack memory via C++17 guaranteed copy elision. A materialized board obeys a strict **single-wave-in-flight** invariant (a wave must drain completely before pushing the next wave). Closed admission sources (`admit`) have one-shot move semantics; resident multi-tick reuse must materialize an open-entry circuit (`unbound` entry) and feed payloads per tick via `push(board, args...)`.
 - **Concurrency vs. Parallelism Boundary**: Core primitives focus on single-core zero-overhead depth-first passthrough and cooperative wavefront interleaving—containing **zero atomic instructions and zero locks by default**. Cross-thread, ISR/DMA, and heterogeneous multi-core (AMP) links must enter and leave through explicit physical boundary nodes without imposing hidden synchronization taxes on the core graph.
-- **Exception & Toolchain Baseline**: Targeting embedded conventions where `-fno-exceptions` and `-fno-rtti` are standard, core state frames provide no exception-unwinding rollback machinery. `waveduct` tracks a modern LLVM baseline: **CMake 4.5+**, **Clang/LLVM 23+ C++26 Modules**, and **`import std;`** (isomorphic across host `llvm-mingw` UCRT and embedded Arm Toolchain for Embedded / ATfE 23.1 + `llvm-libc`).
+- **Exception, Trap & Toolchain Baseline**: Targeting embedded conventions where `-fno-exceptions` and `-fno-rtti` are standard, core state frames provide no exception-unwinding rollback machinery and pull in zero `<cstdlib>` `std::abort()` dependencies. Contract violations (`trap_reason`) surface at compile time during `consteval` proofs, and at runtime invoke a mandatory user-defined `extern "C" void waveduct_trap_hook(waveduct::trap_reason) noexcept` before executing `__builtin_trap()`. `waveduct` tracks a modern LLVM baseline: **CMake 4.5+**, **Clang/LLVM 23+ C++26 Modules**, and **`import std;`** (isomorphic across host `llvm-mingw` UCRT and embedded Arm Toolchain for Embedded / ATfE 23.1 + `llvm-libc`).
 - **Pre-`v1.0` API Freedom**: Until the architecture completes full closed-loop field validation across bare-metal, RTOS, and heterogeneous AMP targets for `v1.0.0`, full freedom is retained to refactor public APIs for model purity.
 
 ---
@@ -31,6 +31,9 @@ To achieve compile-time and cycle-level determinism, `waveduct` enforces strict 
 ```cpp
 import std;
 import waveduct;
+
+// Mandatory board-level fault hook required at link time for runtime builds.
+extern "C" void waveduct_trap_hook(waveduct::trap_reason) noexcept {}
 
 consteval bool verify_circuit() {
   using namespace waveduct;
@@ -65,10 +68,10 @@ static_assert(verify_circuit());
 | Construct | Role | Physical & Type Guarantees |
 | :--- | :--- | :--- |
 | `a \| b` (`chain`) | Sequential morphism composition | Open subgraphs obey associativity `(a \| b) \| c == a \| (b \| c)` |
-| `then(fn)` | Linear causal transformation | Automatic `void` return unit elimination; `[[no_unique_address]]` layout |
+| `then(fn)` | Linear causal transformation | Automatic `void` return unit elimination; preserves `T&` for zero-copy workspace threading; `[[no_unique_address]]` layout |
 | `when(b0, b1, ...)` | SESE parallel fork-join & confluence | Unifies 1-to-N-to-1 diamond broadcast (`const T&` borrow, `0` `shared_ptr`) and multi-source join; $W_{\max} = \sum W_i$ |
 | `route(sel, b0, ...)` | SESE 1-of-N exclusive dispatch | Read-only selector borrow + move-only ownership passthrough; compile-time homogeneous exit check; $W_{\max} = \max W_i$ |
-| `yield()` | Wavefront suspension handoff | **0-byte compile-time evaporation** without a host; inline `yield_slot` when bound to a `frontier` |
+| `yield()` | Wavefront suspension handoff | **0-byte compile-time evaporation** without a host; inline `yield_slot` (`T&` stored as single pointer, `4 * sizeof(void*)` value size fuse) when bound to a `frontier` |
 | `frontier_for<G...>` | Fixed-capacity stack runway | `std::array<frontier_task, W_max>` (`0` heap); driven via `step_n`, `step_phase`, or `drain` with `fifo_policy`, `lifo_policy`, or SplitMix64 `seed_policy` |
 | `admit` / `commit` / `eval` | Host $\leftrightarrow$ dataflow boundaries | Full `constexpr` / `consteval` evaluation for compile-time formal proofs |
 

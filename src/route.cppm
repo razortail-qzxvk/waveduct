@@ -32,10 +32,6 @@ constexpr auto select_sig(sig<void(Args...)> s) {
   return s;
 }
 
-[[noreturn]] inline void route_trap() noexcept {
-  std::abort();
-}
-
 // ============================================================================
 // 2. Merge Primitives (1-of-N -> 1 Homogeneous Confluence): `merge_port` / `merge_sig`
 // - Enforces identical output signatures across all branches at compile time.
@@ -147,7 +143,7 @@ template <typename InSig,
 constexpr void select(route_frame<InSig, Ctx, Selector, Pred, Succ, std::index_sequence<Is...>, Subs...>& frame, Args&&... args) {
   auto raw_idx = frame.selector(std::as_const(args)...);
   if constexpr (std::signed_integral<decltype(raw_idx)>) {
-    if (raw_idx < 0) route_trap();
+    if (raw_idx < 0) [[unlikely]] trap(trap_reason::route_out_of_range);
   }
   const auto target = static_cast<std::size_t>(raw_idx);
   const bool matched =
@@ -155,7 +151,7 @@ constexpr void select(route_frame<InSig, Ctx, Selector, Pred, Succ, std::index_s
             ? (push(frame.branches.template get<Is>(), std::forward<Args>(args)...), true)
             : false) ||
        ...);
-  if (!matched) route_trap();
+  if (!matched) [[unlikely]] trap(trap_reason::route_out_of_range);
 }
 
 template <typename InSig,

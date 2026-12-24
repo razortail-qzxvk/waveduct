@@ -23,10 +23,6 @@ struct frontier_task {
   void* self = nullptr;
 };
 
-[[noreturn]] inline void frontier_trap() noexcept {
-  std::abort();
-}
-
 template <std::size_t Capacity>
   requires(Capacity >= 1)
 struct frontier {
@@ -46,14 +42,14 @@ struct frontier {
 
   // Narrow submission port invoked by wavefront suspension nodes (e.g. `yield_bound`).
   constexpr void enqueue(frontier_task task) {
-    if (count_ >= Capacity) frontier_trap();
+    if (count_ >= Capacity) [[unlikely]] trap(trap_reason::frontier_overflow);
     tasks_[count_++] = task;
   }
 
   // Order-preserving single-step primitive: pops the `idx`-th active head, advances
   // one segment, and returns immediately to unwind the host call stack.
   constexpr void step_at(std::size_t idx) {
-    if (idx >= count_) frontier_trap();
+    if (idx >= count_) [[unlikely]] trap(trap_reason::frontier_bad_index);
     const auto task = tasks_[idx];
     for (std::size_t i = idx; i + 1 < count_; ++i) {
       tasks_[i] = tasks_[i + 1];

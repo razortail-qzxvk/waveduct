@@ -4,6 +4,19 @@ All notable changes to `waveduct` will be documented in this file.
 
 The project adheres to Semantic Versioning. Prior to `1.0.0`, minor version increments (`0.x.0`) may introduce breaking API changes to preserve architectural purity.
 
+## [0.1.2] - 2026-12-24
+
+### Changed
+
+- **Three-Tier Safety Trap (`waveduct:core`, `waveduct:frontier`, `waveduct:route`)**: Replace `<cstdlib>` `std::abort()` calls with a freestanding-friendly contract trap (`trap_reason`):
+  1. `consteval` contexts invoke an undefined non-constexpr sentinel `consteval_trap_triggered(reason)` so compile-time proofs surface the exact violation code in compiler diagnostics.
+  2. Runtime builds invoke a mandatory board-level C hook `extern "C" void waveduct_trap_hook(trap_reason) noexcept` (left undefined by the library so firmware/applications must explicitly own fault shutdown), followed by an optional lock-free diagnostic handler (`set_trap_handler` / `get_trap_handler`), and terminate unconditionally via `__builtin_trap()`.
+
+### Added
+
+- **Zero-Copy Reference Passthrough (`waveduct:core`, `waveduct:then`, `waveduct:when`, `waveduct:endpoints`, `waveduct:yield`)**: Preserve lvalue references (`U&` / `const U&`) through `then_map_sig` and unify `slot_arg_box` across `yield_slot`, `when` `join_slot`, and `eval_runner`, enabling large non-copyable/immovable workspaces to traverse wavefront suspension and confluence points as single pointers (`sizeof(void*)`).
+- **Compile-Time `yield_slot` Payload Size Fuse (`waveduct:yield`)**: Enforce `max_yield_slot_bytes` (`4 * sizeof(void*)`: 16 B on 32-bit MCUs, 32 B on 64-bit hosts) during signature deduction to prevent accidental static RAM bloat when parking large structs by value across `yield()`, with explicit per-type opt-in via `allow_large_yield_v<T>`.
+
 ## [0.1.1] - 2026-12-17
 
 ### Fixed

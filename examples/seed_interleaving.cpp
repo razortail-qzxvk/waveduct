@@ -5,6 +5,10 @@
 import std;
 import waveduct;
 
+extern "C" void waveduct_trap_hook(waveduct::trap_reason reason) noexcept {
+  std::println("[waveduct][trap] contract violation (reason={})", static_cast<unsigned>(reason));
+}
+
 int main() {
   using namespace waveduct;
   using trace_t = std::array<int, 4>;
