@@ -1,6 +1,21 @@
 # Concurrency Model & Architectural Rationale
 
-This document summarizes the three-dimensional conceptual model and physical C++26 mechanics behind `waveduct`. For current design boundaries, early-stage scheduling caveats, and anti-patterns, see [`known-limitations.md`](known-limitations.md).
+This document defines the concurrency model, three-dimensional orthogonal mechanics, upper-half / lower-half host contract, and formal determinism boundaries of `waveduct`. For anti-patterns and low-level C++ lifetime constraints, see [`known-limitations.md`](known-limitations.md).
+
+---
+
+## Core Positioning & Design Philosophy
+
+Conventional imperative programs (`;`, `if`, `while`) organize computation around the control-flow graph of a sequential instruction pointer, bolting concurrency onto imperative threads via callbacks, locks, or dynamically scheduled queues. In high-rate bare-metal control loops, RTOS firmware, and heterogeneous multi-core (SMP/AMP) systems, subordinating dataflow to dynamic control flow often introduces heap allocations, opaque synchronization barriers, and interleaving races that are difficult to verify statically.
+
+`waveduct` inverts this structural hierarchy:
+
+- **Causal Dataflow as the Static Primary Structure**: Computation is expressed as a **static software circuit board (`Board`)** whose full C++ type and memory layout are fixed at compile time.
+- **Physical Contexts as Segmented Execution Heads**: CPU/DSP cores, hardware interrupts (ISRs), and OS threads act as segmented read/write execution heads (`EntryCert`, `RWHeadCert`, `RWHead`) attached to explicit register cuts on the board under move-only linear capability tokens.
+- **Globally Asynchronous, Locally Synchronous (GALS)**: Cut-free subgraphs within a single execution domain collapse into synchronous function-call chains (`0` atomic instructions, `0` state bytes). Cross-context boundaries pass exclusively through hardware SPSC register substrates whose weakest sound synchronization policy is deduced statically from physical domain coordinates.
+- **Bounded Determinism Separated from Overwrite Sampling**: Default cuts form a capacity-constrained **Bounded Kahn Process Network (KPN)**—isomorphic to a deterministic 1-safe Single-Entry Single-Exit (SESE) Petri net subclass—whose output sequence is invariant to thread and interrupt scheduling jitter. Where fast producers must publish state to much slower consumers without backpressure, an explicit wait-free triple-buffer channel exits the lossless Kahn regime by design.
+
+> **Dual-Track Packaging (`C++26 Modules` & `C++23 Headers`)**: The canonical kernel lives in C++26 modules (`src/*.cppm`) and is mirrored 1-to-1 as freestanding GCC 14.3+ / Clang C++23 headers (`include/waveduct/*.hpp`) with identical memory layout, synchronization policies, and `consteval` verification semantics.
 
 ---
 
@@ -10,72 +25,120 @@ This document summarizes the three-dimensional conceptual model and physical C++
 
 ### 1.1 Node Dimension (Causal SESE Algebra)
 
-Classical imperative code (`;`, `if`, `while`) walks a sequential control-flow graph with a single instruction pointer. `waveduct` expresses causal partial order as closed **Single-Entry Single-Exit (SESE)** supernodes over a left-associated expression tree:
+The node dimension expresses local causal partial order as closed **Single-Entry Single-Exit (SESE)** supernodes over a left-associated expression tree:
 
-- **Sequential Composition (`a | b`)**: Node descriptors store only `pred` (via `left_associate`), so `(a | b) | c` and `a | (b | c)` normalize to the exact same C++ type without carrying a `Succ` template parameter.
-- **Linear Morphism (`then(fn)`)**: Applies `fn` to incoming values; `void` returns eliminate automatically to an empty pack, while lvalue references (`T&`) pass through without decay.
-- **Exclusive Coproduct (`route(sel, b0, ...)` and `match(sel, b0, ...)`)**: `route` borrows arguments as `const T&...` for index selection and forwards full ownership into the single chosen branch; `match` lowers `std::variant`-producing selectors directly onto `then | route`. All branches must converge to an identical output duct.
-- **Parallel Product (`when(b0, b1, ...)`)**: Broadcasts incoming arguments as `const T&...` across $N$ branches and flattens heterogeneous branch outputs in declaration order (`void` branches act as unit elements).
+- **Left-Associated Sequential Composition (`a | b`)**: Each node descriptor holds only its predecessor `pred` (normalized recursively via `left_associate`) without carrying a successor template parameter, so `(a | b) | c` and `a | (b | c)` normalize to the exact same C++ type.
+- **Linear Morphism (`then(fn)`)**: Consumes upstream arguments and pushes the result downstream; `void` returns eliminate automatically to an empty argument pack, while lvalue references (`T&`) pass through without decay.
+- **Exclusive Coproduct (`route` and `match`)**: `route(sel, b0, ...)` borrows arguments as `const T&...` to compute an arm index and transfers full payload ownership to the single selected branch, requiring homogeneous output ducts across all arms. `match` maps `std::variant` values onto zero-overhead index dispatch and arm unpacking, supporting both selector-projected `match(sel, subs...)` and chained `match(subs...)` directly consuming an upstream single-argument `std::variant` (avoiding an identity projection closure and extra `ThenFrame`).
+- **Parallel Tensor Product (`when(b0, b1, ...)`)**: Broadcasts read-only `const T&...` borrows across $N$ branches ($1 \le N \le 255$) and concatenates heterogeneous branch outputs in declaration order (`void`-returning branches act as zero-byte unit elements).
 
-### 1.2 Thread Dimension (`Domain`-Coupled Ducts & Hardware Registers)
+### 1.2 Thread Dimension (`Domain`-Coupled Ducts & GALS Register Cuts)
 
-Rather than treating execution contexts as runtime scheduler pointers queried dynamically, `waveduct` encodes physical topology directly into the compile-time channel signature (`Duct`):
+Rather than querying runtime scheduler pointers dynamically, the thread dimension encodes physical topology directly into the compile-time channel signature (`Duct`):
 
 ```cpp
 std::type_identity<Domain(Args...)>
 ```
 
-Each `Domain<DomainDesc{.core, .thread, .notify}, LaneId>` identifies a physical CPU/DSP core, a preemption thread or ISR context, an optional non-blocking doorbell hook (`notify`), and a logical cooperative lane (`Domain::lane<Id>`) sharing the same thread.
+Each `Domain<DomainDesc{.core, .thread, .notify}, LaneId>` statically identifies a physical core index `.core`, a preemption thread or ISR context `.thread`, an optional non-blocking wakeup doorbell function pointer `.notify`, and a cooperative logical lane `Domain::lane<Id>` sharing the same physical thread.
 
-- **Polarized SESE Domain Conservation**: `then`, `route`, and `when` strictly conserve `Domain` from entry to exit. Any branch that offloads work to another domain inside `when` or `route` must return to the enclosing domain before confluence. Consequently, `when` and `route` confluence counters never require atomic read-modify-write instructions.
-- **Exclusive Domain-Crossing Primitive (`to`)**: `to<Dest, ...>()` is the sole construct permitted to change `Domain`. When `SrcDomain == DestDomain`, `to` obeys the functor identity law and evaporates to **zero bytes** during materialization.
-- **Topology-Deduced Synchronization Policies**: Across distinct domains, `ToFrame` inherits from a standalone hardware register substrate (`shift_register` / `triple_buffer`) and selects the weakest sound memory-order policy at compile time:
-  1. `single_thread` (`Src.core == Dst.core && Src.thread == Dst.thread`, distinct `lane_id` or `yield()`): plain non-atomic loads/stores, 1-byte alignment.
-  2. `same_core` (`Src.core == Dst.core && Src.thread != Dst.thread`, e.g., single-core MCU `ISR <-> MainLoop`): `memory_order_relaxed` single-instruction accesses paired with compiler `std::atomic_signal_fence`, **zero hardware bus barriers**, 1-byte line alignment.
-  3. `cross_core` (`Src.core != Dst.core`, SMP/AMP): `load(acquire)` / `store(release)` (or `exchange(acq_rel)` in `TripleBuffer`) with **128-byte cache-line isolation** between control cursors and payload slots to eliminate false sharing.
+- **Polarized SESE Domain Conservation**: `then`, `route`, `match`, and `when` strictly conserve `Domain` from entry to exit. If a branch inside `when` or `route` offloads work to another domain via `to`, it must return to the enclosing domain via `to` before confluence. Consequently, SESE confluence state is read and mutated solely by the enclosing domain and **never requires atomic read-modify-write (RMW) instructions**.
+- **Sole Domain-Crossing Primitive (`to`) & Same-Domain Evaporation**: `to<Dest, ...>()` is the only primitive permitted to change `Domain`. When `SrcDomain == DestDomain`, `to` obeys the functor identity law and **evaporates to 0 bytes** during materialization. Across distinct domains, `to` statically requires trivially destructible payloads, no bare mutable lvalue references (`T&`), and a slot size within `max_register_slot_bytes` (`128 B`).
+- **Three Topology-Deduced Synchronization Policies**: Each materialized `ToFrame` inherits directly from a standalone register substrate and selects the weakest sound synchronization policy at compile time:
+  1. `single_thread` (`Src.core == Dst.core && Src.thread == Dst.thread`, cross-`lane` or intra-lane `yield()`): plain non-atomic loads/stores, 1-byte compact alignment, and **compile-time suppression of `DomainDesc::notify` doorbell calls** so a thread never issues spurious self-wakeup syscalls;
+  2. `same_core` (`Src.core == Dst.core && Src.thread != Dst.thread`, e.g., single-core MCU `ISR <-> MainLoop`): `memory_order_relaxed` single-instruction accesses paired with compiler `std::atomic_signal_fence`, **zero hardware bus barrier instructions**;
+  3. `cross_core` (`Src.core != Dst.core`, SMP/AMP): `load(acquire)` / `store(release)` (or single-byte `exchange(acq_rel)` in `TripleBuffer`) with **128-byte cache-line isolation** between control cursors and payload slots to eliminate cross-core false sharing.
 
-### 1.3 Super Dimension (In-Place Board Materialization & Static Cut Extraction)
+### 1.3 Super Dimension (In-Place Frame Materialization, Single-Wave Envelopes & Post-Order URIs)
 
-The super dimension anchors the abstract graph into immovable static or stack memory (`Board`) and partitions driving authority across execution heads:
+The super dimension materializes abstract graph descriptors into immovable static or stack-resident frame trees (`Board`) and extracts all asynchronous cuts at compile time:
 
-- **`MakeSucc` Prvalue Nesting**: Backward `materialize` threads prvalue factory closures from `EndSink` back to entry. Combined with aggregate `ProductBox` branch storage, every frame constructs directly at its final memory address via C++17 guaranteed copy elision (`0` heap allocations, `0` moves).
-- **Monochrome Fast Path vs. 1-Byte Async Envelope**: `has_cut` statically detects whether a `when` or `route` supernode encloses any register cut (`is_async`). Cut-free supernodes carry **0 state bytes** (`RouteState<false>`, `WhenState<false>`) and trigger `when` confluence statically on the last branch (`I + 1 == branch_count`). Async supernodes add only a **1-byte** state (`bool busy` or `uint8_t pending`), enforcing a single-wave-in-flight envelope across the SESE region so fast branches cannot overtake slow branches out of causal FIFO order.
-- **Post-Order DAG DFS (`ExtractUriSet`) & Capability Bijection (`RWHeadCert`)**: Without storing runtime pointer tables, `ExtractUriSet` performs a compile-time post-order DFS over the materialized `Root` type, producing zero-storage member-offset paths (`Uri<StepDown, StepBranch<I>, ...>`) for every materialized `ToFrame`. `board.bind_certs<Ds...>()` verifies a compile-time bijection against `Board::Domains` and issues one move-only `RWHeadCert` per domain (`admit` enabled iff `D == EntryDomain`; `conduct` enabled iff `D` owns destination `ToFrame` cuts).
-- **`consteval` Global Chaos Model Checking**: `Board::all_to_frame_refs()` is marked `consteval`—inaccessible at runtime so capability isolation cannot be bypassed, yet enabling deterministic SplitMix64 random-interleaving model checking across all cores, ISRs, and lanes inside `static_assert` proofs.
+- **`MakeSucc` Backward Prvalue Nesting & Zero-Overhead `Board`**: `materialize` passes prvalue constructor factories backward from `EndSink` to entry, constructing the entire frame tree in place at its final address via C++17 guaranteed copy elision (`0` heap allocations, `0` moves, `sizeof(Board) == Board::root_bytes` with zero administrative bytes, and full `constinit` static residency). Cut-free monochrome graphs (`Evaluable<D, Graph, Args...>`) can also be evaluated directly via `eval<D>(g, args...)` without materializing a `Board`.
+- **Monochrome `0 B` Fast Path vs. `1 B` Async SESE Envelope**: `has_cut` determines at compile time whether a supernode encloses any register cut (`is_async`). Cut-free `route`/`when` frames occupy **0 state bytes** (`when` joins statically on its final branch `I + 1 == branch_count`). Async `route`/`when` frames add **1 byte** of non-atomic state (`bool busy` or `uint8_t pending`), paired with upstream `LocalReady` probing to enforce at most `1` wave in flight inside that SESE envelope so fast branches cannot overtake slow branches out of causal order.
+- **Post-Order DAG DFS (`ExtractUriSet`) & `consteval` Chaos Model Checking**: Without runtime vtables or pointer arrays, `ExtractUriSet` performs a compile-time post-order DFS over `Root`, generating zero-storage member-offset paths (`Uri<StepDown, StepBranch<I>, ...>`) for every materialized `ToFrame`. `Board::all_to_frame_refs()` is restricted to `consteval` (invisible at runtime so capability isolation cannot be bypassed), allowing arbitrary multi-core, ISR, and multi-lane interleavings to be model-checked inside `static_assert` via deterministic pseudo-random scheduling (SplitMix64).
 
 ---
 
-## 2. Kahn Determinism vs. Wait-Free Overwrite (`ShiftRegister` vs. `TripleBuffer`)
+## 2. Upper-Half / Lower-Half Split & Orthogonal Capability Tokens
 
-`to` supports two distinct SPSC register substrates whose formal guarantees differ fundamentally:
+To run unmodified across bare-metal loops, RTOS kernels, desktop thread pools, and AMP firmware, the super dimension separates the freestanding **upper-half** dataflow kernel from the platform-specific **lower-half** host adapter.
 
-### 2.1 Within the Kahn Process Network Regime (`to<Dest, Cap>()` / `ShiftRegister`)
+### 2.1 Orthogonal Admission vs. Stepping Capabilities (`EntryCert` vs. `RWHeadCert`)
 
-By default, `to<Dest, Cap>()` (default `Cap = 4`, mirrored `[0, 2*Cap)` divisionless ring for `Cap >= 2` and 1-byte flip-flop for `Cap == 1`) pairs bounded FIFO storage with `LocalReady` downstream probing. Before a producer admits a wave or a consumer pops a `ToFrame`, `LocalReady::check` verifies that every reachable next-hop register has space and no intervening async `when`/`route` envelope is `busy`.
+A circuit board exposes two orthogonal authorities, represented as move-only linear tokens anchored directly to `Root*` (decoupled from the outer `Board` container type):
 
-Under this contract, the subgraph forms a bounded **Kahn Process Network (KPN)**:
-- **Lossless & Order-Preserving**: No token is dropped or reordered; output sequences depend solely on input sequences, invariant to thread scheduling jitter.
-- **Engineering Cost**: Graph authors must account for backpressure—sizing `Cap` to absorb expected bursts (or ping-ponging explicit workspace pointers `Ws*` with `Cap = 2`) and handling `busy` rejection via `can_admit()` / `try_admit()` at external boundaries.
+1. **Entry Admission Token (`EntryCert<InDuct, Root>`)**:
+   - Exclusively injects external waves into the board's `EntryDomain` (`can_admit()` / `try_admit(args...)` / `admit(args...)`). Carries no `conduct` interface and does not require the first frame to be a `ToFrame`.
+2. **Read/Write Head Stepping Token (`RWHeadCert<Root, D>`)** (valid iff `UriSetForRoot<Root, D>::size > 0`):
+   - Exclusively discharges ready `ToFrame` cuts owned by destination domain `D` (`has_ready()` / `ready_count()` / `conduct()` / `conduct(budget)` / `conduct_until_quiescent()`), upholding the single-consumer invariant of the underlying SPSC registers. Carries no `admit` interface.
 
-### 2.2 Exiting the Kahn Regime (`to<Dest, TripleBuffer>()`)
+`Board` itself remains stateless and provides `constexpr noexcept` issuance primitives:
 
-`to<Dest, TripleBuffer>()` replaces the FIFO queue with a 3-slot wait-free O(1) overwrite mailbox:
-- `can_push()` is **unconditionally `true`**, severing upstream backpressure so hard real-time producers never stall on downstream busy states.
-- Each producer push atomically swaps its freshly written slot into the shared middle cell and sets `fresh_bit`, **overwriting and discarding any unconsumed intermediate value**.
+- **Targeted issuance**: `board.issue_entry()` and `board.issue_rw_head<D>()` (usable directly at namespace scope on `constinit` static boards);
+- **Bijective bundle**: `board.bind_certs<Ds...>()` statically verifies via a finite-set pigeonhole check that `Ds...` forms a duplicate-free bijection with `Board::RWHeadDomains`, returning `std::tuple<EntryCert<...>, RWHeadCert<Root, Ds>...>` (a pure source domain with no inbound `ToFrame` occupies no `RWHeadCert` slot; a cut-free board's `bind_certs<>()` returns a 1-tuple `std::tuple<EntryCert<...>>`).
+
+Because `EntryCert` and `RWHeadCert` are decoupled, round-trip boards returning to an origin lane (e.g., `SlowLane -> DspCore -> SlowLane`) or self-yielding boards (`SlowLane` with `yield()`) can freely enroll their `RWHeadCert` in a multi-lane `RWHead` alongside pure downstream boards.
+
+### 2.2 Contract Between the Freestanding Upper Half and Physical Host Lower Half
+
+- **Upper-Half Freestanding Kernel (`src/*.cppm` / `include/waveduct/waveduct.hpp`)**:
+  Delivers only the passive `Board`, non-blocking tokens `EntryCert` / `RWHeadCert`, and same-thread multiplexer `RWHead`—with **zero blocking primitives, zero OS headers, and zero dynamic allocation**. Unrecoverable contract violations fail compilation in `consteval` contexts and route at runtime through the user-supplied `extern "C" void waveduct_trap_hook(waveduct::TrapReason) noexcept` before trapping.
+- **Lower-Half Physical Host Adapter (e.g., `include/waveduct/zephyr_host.hpp` `waveduct::zephyr`)**:
+  Adapts the freestanding kernel to concrete OS or hardware primitives across four responsibilities:
+  1. **Board Residency & One-Shot Issuance Guard**: Either reside in `constinit` static storage with compile-time token issuance, or wrap runtime boards in a one-shot issuance guard (e.g., `HostedBoard`);
+  2. **Multi-Producer Entry Upgrade (SPSC $\to$ MPSC)**: `EntryCert` targets the zero-overhead single-producer path; when multiple threads, SMP cores, or ISRs contend for the same board entry, the host serializes admission (e.g., `SpinSharedEntry` via interrupt-masking `k_spinlock` in Zephyr, or `MutexSharedEntry` via priority-inheritance `k_mutex`);
+  3. **Physical Doorbell Binding (`DomainDesc::notify`)**: Connects the `noexcept` notification hook to platform wakeup primitives (e.g., ISR-safe `SemDoorbell` backed by a binary `k_sem`), following a drain-before-sleep loop to avoid lost wakeups;
+  4. **Worker Hosting & Type-Erased Driver Handles**: Binds `RWHeadCert` / `RWHead` exclusively to static RTOS or OS threads (`StaticWorker` with optional SMP CPU pinning) and exposes zero-allocation function-pointer trampolines (`EntryHandle`, `ConductHandle`) when crossing legacy C/C++ driver headers.
+
+---
+
+## 3. Determinism Boundary: Bounded Kahn Networks vs. Wait-Free Overwrite
+
+`to` supports two SPSC register substrates with fundamentally different formal guarantees:
+
+### 3.1 Bounded Kahn Process Network Regime (`to<Dest, Cap>()` / `ShiftRegister`)
+
+Default `to<Dest, Cap>()` (default `Cap = 4`; `[0, 2*Cap)` mirrored divisionless ring cursor for `Cap >= 2` and 1-byte flip-flop specialization for `Cap == 1`) pairs bounded FIFO storage with downstream `LocalReady` probing. An upstream producer or cut conducts only when every reachable next-hop register has free space and all intervening async `when`/`route` envelopes are idle.
+
+Within this regime, the subgraph forms a capacity-constrained **Bounded Kahn Process Network (1-safe SESE deterministic Petri net subclass)**:
+
+- **Lossless & Schedule-Invariant**: No in-flight wave is dropped or reordered; output sequences are uniquely determined by input sequences regardless of multi-core speed ratios or interrupt preemption timing.
+- **Engineering Cost**: Backpressure is explicit—`Cap` must be sized for expected bursts (or paired with `Cap = 2` double-buffered workspace pointers), and external pulse sources must handle full-pipeline rejection via `can_admit()` / `try_admit()`.
+
+### 3.2 Exiting the Kahn Regime (`to<Dest, TripleBuffer>()`)
+
+`to<Dest, TripleBuffer>()` replaces FIFO queueing with a 3-slot wait-free O(1) latest-value mailbox:
+
+- Producer `can_push()` is **unconditionally `true`**, severing downstream backpressure from hard real-time producers;
+- Each write seals a private slot and publishes it via a single-byte atomic swap while setting `fresh_bit`, **overwriting and retiring any unconsumed intermediate frame**.
 
 > [!IMPORTANT]
-> **When Leaving Kahn Semantics Is Safe—and When to Avoid It**
+> **Cross-Rate Selection Rules & Async SESE Composition Boundary**
 >
-> Introducing `TripleBuffer` intentionally sacrifices history completeness; the graph is **no longer a Kahn network**.
-> - **Recommended (`Producer Rate >> Consumer Rate`)**: High-rate control loops or ISRs publishing tear-free latest state snapshots (telemetry, thermal interlocks, slow supervisory loops) to a much slower consumer. Because the consumer samples a quasi-continuous stream at a lower Nyquist/supervisory rate, retaining only the freshest sealed frame yields predictable behavior without blocking the fast domain.
-> - **Not Recommended (Near-Equal Nominal Rates)**: Do **not** place `TripleBuffer` between domains operating at similar frequencies (or integer-locked synchronous rates). Minor phase drift or jitter near 1:1 rates causes non-deterministic single-frame drops and dry polls; use `ShiftRegister<Cap>` for equal-rate elastic phase locking.
+> - **When to Use (`Producer Rate >> Consumer Rate`)**: High-frequency ISRs or fast control loops publishing tear-free latest state snapshots to slower telemetry, diagnostics, or supervisory protection loops.
+> - **When to Avoid (Nominal Equal or Near-Equal Rates)**: Never place `TripleBuffer` between domains running at comparable rates; slight phase drift causes non-deterministic single-frame drops and dry polls. Use `ShiftRegister<Cap>` for equal-rate or integer-locked pipelines.
+> - **Async SESE Single-Wave Lock Boundary**: Placing `to<Dest, TripleBuffer>()` *inside* a branch of an async `when` or `route` does not make the enclosing supernode wait-free—the supernode's 1-byte single-wave lock (`pending` / `busy`) still limits the region to 1 wave in flight. Place `TripleBuffer` **at the board entry / upstream of SESE supernodes**, or decouple fast and slow paths into separate `Board` instances sharing a lock-free snapshot buffer.
 
 ---
 
-## 3. Intra-Domain `yield()` and Reverse-Topological Micro-Stepping
+## 4. Intra-Domain `yield()` Micro-Stepping & `CooldownArbiter` Multiplexing
 
-Cooperative slicing of long single-core computations (`yield()`) requires no separate coroutine frame or external task queue. Instead, `yield()` is unified directly into `:to` as `ToNode<Unbound, YieldSpec>`:
+### 4.1 `yield()` and Reverse-Topological Draining
 
-- Resolves `DestDomain = SrcDomain` with `evaporate_same_domain = false`, `Cap = 1`, `single_thread` policy (zero atomics), and suppressed doorbell notifications.
-- Marks `has_cut == true`, so `eval` statically rejects graphs containing `yield()` and requires `make_board` materialization.
-- Because `ExtractUriSet` records `TypeLists<DownList, SelfList>` (post-order DFS), downstream `yield()` cuts precede upstream `yield()` cuts inside `RWHeadCert::conduct`. Consequently, stepping a multi-stage micro-stepped lane naturally obeys **reverse-topological draining**: an in-flight wave advances through its remaining downstream micro-steps before upstream stages pull the next wave forward.
+Cooperative time-slicing (micro-stepping) of long single-core computations requires neither stackful fibers nor heap-allocated coroutine frames. `waveduct` unifies `yield()` directly into `:to` as `ToNode<Unbound, YieldSpec>`:
+
+- Resolves `DestDomain = SrcDomain` with `evaporate_same_domain = false`, `Cap = 1`, `single_thread` non-atomic policy, and suppressed doorbell notifications;
+- Marks `has_cut == true` (`eval` statically rejects graphs containing `yield()`, requiring `Board` residency);
+- Because `ExtractUriSet` uses post-order traversal (`TypeLists<DownList, SelfList>`), downstream `yield()` cuts precede upstream `yield()` cuts inside `RWHeadCert::conduct`. Stepping a multi-stage lane naturally obeys **reverse-topological draining**: an in-flight wave finishes its remaining downstream micro-steps and frees slots before upstream stages pull the next wave in, minimizing single-wave in-flight latency.
+
+### 4.2 `CooldownArbiter` (`Strides` / `Quotas`) and Multi-Lane `RWHead`
+
+When a single physical thread (identical `.core` and `.thread`) hosts multiple cooperative lanes (`Domain::lane<1>`, `lane<2>`, ...) operating at different priority ratios, `make_rw_head<Arbiter>(certs...)` binds their `RWHeadCert` tokens into a zero-atomic single-thread execution head driven by the standalone `cooldown_arbiter` substrate:
+
+- **Two Static Ratio Shells**:
+  - `Strides<S0, S1, ...>`: Directly specifies the cooldown stride assigned to each lane after conducting `1` step (zero LCM scaling);
+  - `Quotas<Q0, Q1, ...>`: Specifies target execution quota weights, converted at compile time via overflow-checked `gcd`/`lcm` into `stride_i = LCM / Q_i`.
+- **Three Deterministic Arbitration Properties**:
+  1. **Overflow-Free Relative Reduction**: Each step subtracts only the minimum cooldown among currently *ready* lanes (`min_cd`), keeping every lane's state strictly bounded within `[0, max(stride)]`;
+  2. **Idle Capping Without Debt Accumulation**: Unready lanes clamp at cooldown `0` without banking historical idle credit (preventing CPU starvation bursts upon wakeup), while partially cooled lanes cannot bypass remaining cooldown by briefly going idle;
+  3. **Slow-Lane Tie-Breaking & Backpressure Work Conservation**: When multiple ready lanes hit `cooldown == 0` simultaneously, the lane with the larger stride (lower frequency) steps first to bound tail latency; if a fast lane stalls on downstream backpressure (`!has_ready()`), the arbiter automatically skips it and advances ready slower lanes to drain downstream capacity without deadlock.

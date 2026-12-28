@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //===----------------------------------------------------------------------===//
 
-// Verifies that `shift_register` and `triple_buffer` can be imported and linked
-// completely standalone without importing `waveduct` or defining `waveduct_trap_hook`.
+// Verifies that `shift_register`, `triple_buffer`, and `cooldown_arbiter` can be
+// imported and linked completely standalone without importing `waveduct` or
+// defining `waveduct_trap_hook`.
 
 import std;
 import shift_register;
 import triple_buffer;
+import cooldown_arbiter;
 
 namespace {
 
@@ -101,11 +103,58 @@ constexpr bool test_standalone_triple_buffer() {
   return acc == 42 && !pulse.is_valid();
 }
 
+constexpr bool test_standalone_cooldown_arbiter() {
+  using namespace cooldown_arbiter;
+
+  static_assert(!valid_strides<1>() && !valid_strides<1, 0>() && valid_strides<1, 4>());
+  static_assert(!valid_quotas<4>() && !valid_quotas<4, 0>() && valid_quotas<4, 1>());
+  static_assert(!valid_quotas<std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max() - 1uz>());
+
+  static_assert(valid_arbiter<Strides<1, 4>> && valid_arbiter<Quotas<4, 1>> && !valid_arbiter<int>);
+  static_assert(Quotas<4, 1>::strides == Strides<1, 4>::strides);
+  static_assert(Quotas<3, 2>::strides == std::array<std::size_t, 2>{2, 3});
+
+  Strides<1, 4> s_arb{};
+  Quotas<4, 1> q_arb{};
+  constexpr std::array<bool, 2> both_ready{true, true};
+  constexpr std::array<std::size_t, 5> expected_4_1{1, 0, 0, 0, 0};
+
+  for (int round = 0; round < 2; ++round) {
+    for (std::size_t step = 0; step < 5; ++step) {
+      const auto sw = s_arb.try_pick(both_ready);
+      const auto qw = q_arb.try_pick(both_ready);
+      if (!sw || !qw || *sw != expected_4_1[step] || *qw != expected_4_1[step]) return false;
+    }
+  }
+
+  Quotas<3, 2> q32{};
+  constexpr std::array<std::size_t, 5> expected_3_2{1, 0, 0, 1, 0};
+  for (std::size_t step = 0; step < 5; ++step) {
+    const auto w = q32.try_pick(both_ready);
+    if (!w || *w != expected_3_2[step]) return false;
+  }
+
+  Strides<1, 4> wake_arb{};
+  for (int i = 0; i < 100; ++i) {
+    if (wake_arb.try_pick({true, false}) != 0uz) return false;
+  }
+  if (wake_arb.try_pick(both_ready) != 1uz) return false;
+  if (wake_arb.try_pick(both_ready) != 0uz) return false;
+  if (wake_arb.try_pick({false, false}).has_value()) return false;
+
+  return true;
+}
+
 static_assert(test_standalone_shift_register());
 static_assert(test_standalone_triple_buffer());
+static_assert(test_standalone_cooldown_arbiter());
 
 } // namespace
 
 int main() {
-  return (test_standalone_shift_register() && test_standalone_triple_buffer()) ? 0 : 1;
+  return (test_standalone_shift_register() &&
+          test_standalone_triple_buffer() &&
+          test_standalone_cooldown_arbiter())
+             ? 0
+             : 1;
 }

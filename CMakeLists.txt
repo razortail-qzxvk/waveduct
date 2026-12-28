@@ -1,10 +1,22 @@
-cmake_minimum_required(VERSION 4.5)
+cmake_minimum_required(VERSION 3.20...4.5)
+
+set(_waveduct_default_modules OFF)
+if(CMAKE_VERSION VERSION_GREATER_EQUAL "4.5")
+  set(_waveduct_default_modules ON)
+endif()
+
+option(WAVEDUCT_BUILD_MODULES    "Build C++26 module target (waveduct::waveduct); requires CMake >= 4.5" ${_waveduct_default_modules})
+option(WAVEDUCT_BUILD_HEADERS    "Expose C++23 header-only target (waveduct::headers)" ON)
 
 if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
-  set(CMAKE_CXX_STANDARD 26)
+  if(WAVEDUCT_BUILD_MODULES)
+    set(CMAKE_CXX_STANDARD 26)
+    set(CMAKE_CXX_MODULE_STD ON)
+  else()
+    set(CMAKE_CXX_STANDARD 23)
+  endif()
   set(CMAKE_CXX_STANDARD_REQUIRED ON)
   set(CMAKE_CXX_EXTENSIONS OFF)
-  set(CMAKE_CXX_MODULE_STD ON)
   set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
   if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -13,48 +25,71 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
 endif()
 
 project(waveduct
-  VERSION 0.2.0
-  DESCRIPTION "Zero-allocation static SESE dataflow boards, domain-typed hardware registers, and deterministic multi-lane scheduling in C++26"
+  VERSION 0.3.0
+  DESCRIPTION "Zero-allocation static SESE dataflow boards, domain-typed hardware registers, and deterministic multi-lane scheduling (C++26 Modules & C++23 Headers / Zephyr Module)"
   HOMEPAGE_URL "https://github.com/razortail-qzxvk/waveduct"
   LANGUAGES CXX
 )
 
 option(WAVEDUCT_BUILD_TESTS       "Build waveduct test suite" ${PROJECT_IS_TOP_LEVEL})
-option(WAVEDUCT_BUILD_EXAMPLES    "Build waveduct example executables" ${PROJECT_IS_TOP_LEVEL})
+option(WAVEDUCT_BUILD_EXAMPLES    "Build waveduct C++26 module example executables" ${PROJECT_IS_TOP_LEVEL})
 option(WAVEDUCT_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(WAVEDUCT_ENABLE_LTO        "Enable ThinLTO (ignored when sanitizers are enabled)" OFF)
 option(WAVEDUCT_NO_EXCEPTIONS     "Compile with -fno-exceptions and -fno-rtti" OFF)
 
 # ============================================================================
-# Primary C++26 Module Library Target
-# Exports `waveduct` as well as standalone `shift_register` and `triple_buffer`.
+# Track 1: C++23 Header-Only Library Target (`waveduct::headers`)
+# Compatible with GCC 14.3+ and Clang 19+ (CMake >= 3.20; Zephyr uses `zephyr/`).
 # ============================================================================
 
-add_library(waveduct)
-add_library(waveduct::waveduct ALIAS waveduct)
+if(WAVEDUCT_BUILD_HEADERS)
+  add_library(waveduct_headers INTERFACE)
+  add_library(waveduct::headers ALIAS waveduct_headers)
 
-target_compile_features(waveduct PUBLIC cxx_std_26)
-set_target_properties(waveduct PROPERTIES
-  CXX_MODULE_STD ON
-  CXX_EXTENSIONS OFF
-)
+  target_include_directories(waveduct_headers INTERFACE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  )
+  target_compile_features(waveduct_headers INTERFACE cxx_std_23)
+endif()
 
-target_sources(waveduct
-  PUBLIC
-    FILE_SET CXX_MODULES
-    BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/src"
-    FILES
-      src/shift_register.cppm
-      src/triple_buffer.cppm
-      src/extra.cppm
-      src/then.cppm
-      src/route.cppm
-      src/when.cppm
-      src/to.cppm
-      src/eval.cppm
-      src/super.cppm
-      src/waveduct.cppm
-)
+# ============================================================================
+# Track 2: Primary C++26 Module Library Target (`waveduct::waveduct`)
+# Exports `waveduct` as well as standalone `shift_register`, `triple_buffer`,
+# and `cooldown_arbiter` (requires CMake >= 4.5 and Clang/LLVM 23+).
+# ============================================================================
+
+if(WAVEDUCT_BUILD_MODULES)
+  if(CMAKE_VERSION VERSION_LESS "4.5")
+    message(FATAL_ERROR "WAVEDUCT_BUILD_MODULES=ON requires CMake >= 4.5 (or pass -DWAVEDUCT_BUILD_MODULES=OFF for C++23 header-only usage).")
+  endif()
+
+  add_library(waveduct)
+  add_library(waveduct::waveduct ALIAS waveduct)
+
+  target_compile_features(waveduct PUBLIC cxx_std_26)
+  set_target_properties(waveduct PROPERTIES
+    CXX_MODULE_STD ON
+    CXX_EXTENSIONS OFF
+  )
+
+  target_sources(waveduct
+    PUBLIC
+      FILE_SET CXX_MODULES
+      BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/src"
+      FILES
+        src/shift_register.cppm
+        src/triple_buffer.cppm
+        src/cooldown_arbiter.cppm
+        src/extra.cppm
+        src/then.cppm
+        src/route.cppm
+        src/when.cppm
+        src/to.cppm
+        src/eval.cppm
+        src/super.cppm
+        src/waveduct.cppm
+  )
+endif()
 
 # ============================================================================
 # Top-Level Build Hygiene (Warnings, Sanitizers, LTO, Freestanding-Style Flags)
@@ -68,8 +103,6 @@ if(PROJECT_IS_TOP_LEVEL)
     -Wconversion
     -Wdouble-promotion
     -Wsign-conversion
-    -Wshadow-all
-    -Wno-shadow-field-in-constructor
     -Wformat=2
     -Wundef
     -Wnull-dereference
@@ -77,7 +110,6 @@ if(PROJECT_IS_TOP_LEVEL)
     -Wcast-qual
     -Wimplicit-fallthrough
     -Wunused
-    -Wthread-safety
     -fsized-deallocation
     -Wold-style-cast
     -Wnon-virtual-dtor
@@ -85,6 +117,8 @@ if(PROJECT_IS_TOP_LEVEL)
     -Wzero-as-null-pointer-constant
     -Wextra-semi
     -Wsuggest-override
+    $<$<CXX_COMPILER_ID:Clang>:-Wshadow-all;-Wno-shadow-field-in-constructor;-Wthread-safety>
+    $<$<CXX_COMPILER_ID:GNU>:-Wshadow>
   )
 
   if(WAVEDUCT_NO_EXCEPTIONS)
@@ -111,7 +145,7 @@ if(PROJECT_IS_TOP_LEVEL)
       )
     endif()
 
-    if(WAVEDUCT_ENABLE_LTO)
+    if(WAVEDUCT_ENABLE_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
       target_compile_options(waveduct_build_flags INTERFACE -flto=thin)
       target_link_options(waveduct_build_flags INTERFACE
         -flto=thin
@@ -120,7 +154,9 @@ if(PROJECT_IS_TOP_LEVEL)
     endif()
   endif()
 
-  target_link_libraries(waveduct PRIVATE waveduct_build_flags)
+  if(WAVEDUCT_BUILD_MODULES)
+    target_link_libraries(waveduct PRIVATE waveduct_build_flags)
+  endif()
 endif()
 
 # Helper to ensure runtime DLLs (e.g. ASan runtime under llvm-mingw) are found by CTest on Windows.
@@ -140,16 +176,35 @@ endfunction()
 if(WAVEDUCT_BUILD_TESTS)
   enable_testing()
 
-  add_executable(waveduct_standalone_registers_test tests/standalone_registers_test.cpp)
-  target_link_libraries(waveduct_standalone_registers_test PRIVATE waveduct::waveduct waveduct_build_flags)
-  waveduct_register_test(waveduct.standalone_registers_test waveduct_standalone_registers_test)
+  if(WAVEDUCT_BUILD_HEADERS)
+    add_executable(waveduct_headers_self_test tests/headers_self_test.cpp)
+    target_link_libraries(waveduct_headers_self_test PRIVATE waveduct::headers waveduct_build_flags)
+    set_target_properties(waveduct_headers_self_test PROPERTIES
+      CXX_STANDARD 23
+      CXX_STANDARD_REQUIRED ON
+      CXX_EXTENSIONS OFF
+    )
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.28")
+      set_target_properties(waveduct_headers_self_test PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+    endif()
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "4.5")
+      set_target_properties(waveduct_headers_self_test PROPERTIES CXX_MODULE_STD OFF)
+    endif()
+    waveduct_register_test(waveduct.headers_self_test waveduct_headers_self_test)
+  endif()
 
-  add_executable(waveduct_self_test tests/self_test.cpp)
-  target_link_libraries(waveduct_self_test PRIVATE waveduct::waveduct waveduct_build_flags)
-  waveduct_register_test(waveduct.self_test waveduct_self_test)
+  if(WAVEDUCT_BUILD_MODULES)
+    add_executable(waveduct_standalone_registers_test tests/standalone_registers_test.cpp)
+    target_link_libraries(waveduct_standalone_registers_test PRIVATE waveduct::waveduct waveduct_build_flags)
+    waveduct_register_test(waveduct.standalone_registers_test waveduct_standalone_registers_test)
+
+    add_executable(waveduct_self_test tests/self_test.cpp)
+    target_link_libraries(waveduct_self_test PRIVATE waveduct::waveduct waveduct_build_flags)
+    waveduct_register_test(waveduct.self_test waveduct_self_test)
+  endif()
 endif()
 
-if(WAVEDUCT_BUILD_EXAMPLES)
+if(WAVEDUCT_BUILD_EXAMPLES AND WAVEDUCT_BUILD_MODULES)
   add_executable(waveduct_example_heterogeneous_board examples/heterogeneous_board.cpp)
   target_link_libraries(waveduct_example_heterogeneous_board PRIVATE waveduct::waveduct waveduct_build_flags)
 

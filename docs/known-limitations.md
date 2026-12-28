@@ -1,14 +1,14 @@
-# Known Limitations, Early Designs & Anti-Patterns
+# Known Limitations, Composition Boundaries & Anti-Patterns
 
-To keep `waveduct` zero-allocation, exception-free, and cycle-predictable on bare-metal and heterogeneous embedded targets, several structural trade-offs and early-stage compromises exist in `v0.2.0`. Read these boundaries carefully before deploying boards in production firmware.
+To keep `waveduct` zero-allocation, exception-free, and cycle-predictable on bare-metal, RTOS, and heterogeneous multi-core targets, the engine enforces strict static boundaries. Review these constraints before deploying boards in production firmware.
 
 ---
 
 ## 1. Anti-Pattern: Out-of-Band State Coupling ("Unauthorized Cross-Wiring")
 
-`waveduct` enforces causal ordering and memory visibility **only for payloads traveling inside the typed `Duct`** across `then`, `route`, `when`, and `to`.
+`waveduct` enforces causal ordering and memory visibility **only for payloads traveling inside the typed `Duct`** across `then`, `route`, `match`, `when`, and `to`.
 
-Capturing or mutating the same external object from two different graph segments via lambda captures, globals, or aliased pointers—informally, **"unauthorized cross-wiring" (私拉电线)** around the circuit board—completely bypasses the model:
+Capturing or mutating the same external mutable object from two different graph segments via lambda reference captures, globals, or aliased pointers—informally, **"unauthorized cross-wiring"** around the circuit board—bypasses the model:
 
 ```cpp
 SharedState leaked{}; // BAD: shared mutable state wired outside the duct
@@ -18,48 +18,55 @@ auto bad_board = make_board<std::type_identity<Isr50k(int)>>(
          then([&](int x) { leaked.a += x; }))); // Data race & causal order violation!
 ```
 
-- **Zero Protection**: `waveduct` cannot detect out-of-band lambda captures in C++26 and inserts no locks or barriers to protect them. Even within a single thread (`yield()` or multi-lane `RWHead`), cross-wired captures couple stages across micro-steps and destroy wave isolation.
-- **Idiomatic Alternative**: Pass state explicitly through the duct by value, or—for large non-movable buffers exceeding `max_register_slot_bytes` (`128 B`)—pass an explicit workspace pointer (`Workspace*`) linearly through `ShiftRegister` edges (e.g., `Cap = 2` double-buffered ping-pong) so only one active stage owns the pointed-to workspace at any instant.
+- **Zero Protection**: C++ cannot statically forbid out-of-band lambda captures inside user closures, and `waveduct` inserts no locks or barriers to protect external side channels. Even within a single thread (`yield()` or multi-lane `RWHead`), cross-wired captures couple stages across micro-steps and break wave isolation.
+- **Idiomatic Pattern for Large Buffers (`> 128 B`)**: Pass small state by value through the duct. For large non-movable buffers exceeding `max_register_slot_bytes` (`128 B`), allocate a fixed external workspace array and pass an explicit pointer (`Workspace*`) linearly through `ShiftRegister` edges (e.g., `Cap = 2` double-buffered ping-pong) so at most one active stage owns the pointed-to workspace at any instant.
 
 ---
 
-## 2. Early Design: Passive `Board` vs. Active `RWHead` (`ValidCoopCert`)
+## 2. Async SESE Single-Wave Envelope vs. Inner `TripleBuffer` & Stale-Wave Draining
 
-`Domain::lane<Id>` and `make_rw_head<Quotas...>(certs...)` provide a zero-atomic quota multiplexer for sharing a single physical thread across multiple logical lanes (e.g., fast loop vs. micro-stepped calibration lane).
+### 2.1 Why `TripleBuffer` Inside an Async `when` / `route` Branch Does Not Break Backpressure
 
-In `v0.2.0`, this scheduler layer is an early foundational mechanism built around an inherent tension between **passive boards** and **active execution heads**:
+Every asynchronous `when` or `route` supernode (`has_cut == true`) carries a 1-byte single-wave lock (`uint8_t pending` or `bool busy`) probed by upstream `LocalReady`. This lock guarantees that fast branches cannot overtake slow branches across consecutive waves before confluence.
 
-- A materialized `Board` is passive (lazy): nothing executes unless external code injects a pulse via `cert.admit(...)` on its `EntryDomain`.
-- `RWHead`, by contrast, models an active execution head stepping ready `ToFrame` registers (`conduct`) according to compile-time LCM `Quotas...`, and deliberately **forbids `EntryDomain` certificates** (`ValidCoopCert` requires `!T::is_entry_domain`) while exposing no `admit` method of its own.
+If `to<Dest, TripleBuffer>()` is placed **inside** a branch of an async `when` or `route`:
 
-Why sidestep `admit` inside `RWHead`? Generating input pulses inside a quota stepper conflates *when an external event occurs* with *how compute slices are budgeted*. Current `v0.2.0` usage therefore relies on one of two patterns:
-1. **Dedicated Trigger Engine**: Let an ISR or primary thread domain (e.g., `MainLoop` / `lane<0>`) hold the `EntryDomain` certificate and act as the pulse generator charging the first `to<MainLoop::lane<k>>()` register, while `RWHead` exclusively discharges `lane<1>`, `lane<2>`, etc.
-2. **Non-Function / Stateful Pipeline Tasks**: Structure `RWHead`-driven lanes around tasks fed by upstream registers (`ShiftRegister` / `TripleBuffer`) rather than direct synchronous function-call entry points.
+- `TripleBuffer::can_push()` still returns `true`, **but** the enclosing `WhenFrame` / `RouteFrame` remains locked (`pending != 0` / `busy == true`) until every offloaded branch returns to the enclosing domain and joins;
+- Consequently, upstream `can_admit()` sees the busy SESE envelope and rejects new waves until the entire supernode drains, reducing the inner `TripleBuffer` to a 1-wave handoff.
 
-Future pre-`1.0` iterations may refine time-budgeted driving (`conduct_while` / hardware cycle-counter adapters) once validated across more bare-metal control loops.
+**Idiomatic Placement**:
+1. **Upstream / Entry Placement**: Place `to<Dest, TripleBuffer>()` at the board entry or upstream of synchronous/asynchronous SESE supernodes so fast producers overwrite freely while the downstream consumer pulls the freshest snapshot whenever its own SESE pipeline becomes ready.
+2. **Decoupled Multi-Board Topology**: Split the hard real-time control loop and the slow telemetry/supervisory pipeline into two separate `Board` instances (as shown in [`examples/heterogeneous_board.cpp`](../examples/heterogeneous_board.cpp)), feeding the supervisory board via its own `TripleBuffer` entry or reading an atomic snapshot published by the fast board.
+
+### 2.2 In-Flight Wave Cancellation & Emergency Stop
+
+Because `Board` contains no dynamic queue allocator or Asynchronous Cancellation exception mechanism, waves already admitted into `ShiftRegister` cuts must drain forward to clear `WhenFrame::pending` / `RouteFrame::busy` state cleanly:
+
+- Do **not** destroy or zero-fill a `Board` while asynchronous worker cores are mid-`conduct`.
+- To implement fast fault abort or mode-switch flushing, maintain a monotonic `std::atomic<uint32_t> epoch` in board-external read-only context (or pass a generation tag in the wave payload); stages encountering a stale `epoch` can short-circuit heavy compute (`if (wave.epoch != current_epoch) return EarlyExit{};`) so stale in-flight waves drain out of the SESE registers in O(1) time.
 
 ---
 
-## 3. Reference Lifetimes Across `JoinSlot` & Trivial-Destructibility Slots
+## 3. Reference Lifetimes Across `JoinSlot` & Trivially Destructible Slots
 
-To achieve zero discriminator bytes and zero runtime bookkeeping on monochrome fast paths, `WhenFrame` and `ToFrame` impose two low-level C++ lifetime boundaries:
+To achieve zero discriminator bytes and zero runtime destructor bookkeeping on monochrome and cross-domain paths, `WhenFrame` and `ToFrame` enforce two C++ object-lifetime boundaries:
 
-### 3.1 Dangling Lvalue References Across `when` Confluence (`SlotArgBox<T&>`)
+### 3.1 Lvalue Reference Lifetimes Across `when` Confluence (`SlotArgBox<T&>`)
 
-When a `when` branch outputs an lvalue reference `T&`, its `JoinSlot` stores a raw pointer `T*` and dereferences it once all branches arrive. Because C++ lacks borrow-checker lifetime annotations, `WhenFrame` does not pin incoming arguments in an internal heap or optional frame slot:
+When a `when` branch returns an lvalue reference `T&`, its `JoinSlot` stores a raw pointer `T*` and dereferences it once all branches arrive. `WhenFrame` does not copy or extend the lifetime of borrowed input arguments:
 
-| Case | Topology & Reference Origin | Status | Reason |
+| Case | Topology & Reference Origin | Safety | Reason |
 | :--- | :--- | :--- | :--- |
-| **P0** | Synchronous `when` (`!is_async`), branch returns reference to `when` input | Safe | Caller's input argument outlives the full synchronous fold expression. |
-| **P1** | Synchronous `when`, non-final branch returns reference to a branch-local temporary | **Dangles** | Temporary dies at the end of that branch's `push` expression before later branches finish. |
-| **P2** | **Async `when` (`is_async`), synchronous branch returns reference to `when` input** | **Dangles** | When fed by an upstream `ToFrame`, the input lives in `push_to_downstream`'s local `taken` stack tuple and dies when that `conduct` step unwinds—before async sibling branches arrive. |
-| **P3** | Sync or async `when`, branch returns reference to board-external long-lived storage | Safe | Referenced object outlives the entire wave. |
+| **P0** | Synchronous `when` (`!is_async`), branch returns reference to `when` input | **Safe** | Caller's input argument outlives the entire synchronous fold expression. |
+| **P1** | Synchronous `when`, non-final branch returns reference to a branch-local temporary | **Dangles** | Temporary is destroyed when that branch's `push` returns, before later branches join. |
+| **P2** | **Async `when` (`is_async`), synchronous branch returns reference to `when` input** | **Dangles** | When fed by an upstream `ToFrame`, the input resides in `push_to_downstream`'s stack-local `taken` tuple and is destroyed as soon as that `conduct` step unwinds—before async sibling branches return and join. |
+| **P3** | Sync or async `when`, branch returns reference to board-external long-lived storage | **Safe** | Referenced storage outlives the entire wave. |
 
-Note **P2** in particular: adding `to<OtherDomain>()` or `yield()` to *one* branch of a `when` upgrades the enclosing `WhenFrame` from synchronous (`P0`) to asynchronous (`P2`), invalidating any sibling branch that returned a borrowed reference to `when`'s input. Return values (not references) from `when` branches unless referencing long-lived external workspaces (`P3`).
+Pay special attention to **P2's composition sensitivity**: inserting `to<OtherDomain>()` or `yield()` into *one* branch of a previously synchronous `when` upgrades the enclosing `WhenFrame` from `P0` to `P2`, invalidating any sibling branch that returned a borrowed reference to `when`'s input. Return values (or explicit pointers to external workspaces, `P3`) from `when` branches whenever cuts may appear inside the supernode.
 
-### 3.2 Trivially Destructible Register & Join Payloads
+### 3.2 Trivially Destructible Slot Payloads (`ValidSlotPayload`)
 
-`DuctSlot` (used by `WhenFrame` join slots and `ToFrame` / `yield()` registers) uses an unwrapped `union Storage` without `std::optional` engagement flags or destructor tracking:
+`DuctSlot` (backing `WhenFrame` join slots and `ToFrame` / `yield()` registers) uses an unwrapped `union` without runtime engagement flags:
 
-- Payloads entering `to`, `yield()`, or `when` confluence must satisfy `std::is_trivially_destructible_v` (and value packs crossing `to`/`yield()` must not exceed `max_register_slot_bytes = 128`, nor contain bare mutable `T&`).
-- Non-trivially-destructible move-only types (such as `std::unique_ptr<T>`) remain supported in cut-free linear `then`, synchronous `route`, `match`, and `eval` pipelines that do not park into a `DuctSlot`.
+- Payloads entering `when` confluence, `to` domain cuts, or `yield()` micro-steps must satisfy `std::is_trivially_destructible_v` (and payloads crossing `to` / `yield()` must fit within `max_register_slot_bytes = 128` without bare mutable `T&`).
+- Non-trivially-destructible move-only types (such as `std::unique_ptr<T>`) remain supported in cut-free linear `then`, synchronous `route` / `match`, and `eval` pipelines that never park into a `DuctSlot`.

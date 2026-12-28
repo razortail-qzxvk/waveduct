@@ -23,7 +23,7 @@ extern "C" void waveduct_trap_hook(TrapReason reason) noexcept;
 // if a contract violation occurs during `consteval` formal verification.
 [[noreturn]] void consteval_trap_triggered(TrapReason reason) noexcept;
 
-[[noreturn]] constexpr void trap(TrapReason reason) noexcept {
+export [[noreturn]] constexpr void trap(TrapReason reason) noexcept {
   if consteval {
     consteval_trap_triggered(reason);
   } else {

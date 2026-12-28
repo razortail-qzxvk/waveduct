@@ -51,21 +51,22 @@ int main() {
         accum += x;
       }));
 
-  auto [fast_src, fast_cert] = fast_board.bind_certs<Isr50k, FastLane>();
-  auto [slow_src, slow_cert] = slow_board.bind_certs<Isr50k, SlowLane>();
+  // Pure source `Isr50k` has no incoming `ToFrame`, so `bind_certs` returns `[EntryCert, RWHeadCert]`.
+  auto [fast_entry, fast_cert] = fast_board.bind_certs<FastLane>();
+  auto [slow_entry, slow_cert] = slow_board.bind_certs<SlowLane>();
 
-  // 2:1 cooperative quota multiplexer over `FastLane` and `SlowLane` (0 atomics between lanes).
-  auto main_head = make_rw_head<2, 1>(std::move(fast_cert), std::move(slow_cert));
+  // 2:1 cooperative quota multiplexer (`Quotas<2, 1>`, equivalent to `Strides<1, 2>`).
+  auto main_head = make_rw_head<Quotas<2, 1>>(std::move(fast_cert), std::move(slow_cert));
 
-  for (int i = 0; i < 6; ++i) fast_src.admit(2); // 6 * 2 = 12
-  slow_src.admit(5);                             // (5 + 1) * 2 = 12
-  slow_src.admit(8);                             // (8 + 1) * 2 = 18 -> total = 42
+  for (int i = 0; i < 6; ++i) fast_entry.admit(2); // 6 * 2 = 12
+  slow_entry.admit(5);                             // (5 + 1) * 2 = 12
+  slow_entry.admit(8);                             // (8 + 1) * 2 = 18 -> total = 42
 
   std::size_t slices = 0;
   while (main_head.has_ready()) {
     slices += main_head.conduct(1);
   }
 
-  std::println("[quota<2, 1>] slices={} accum={} trace={}", slices, accum, trace);
+  std::println("[Quotas<2, 1>] slices={} accum={} trace={}", slices, accum, trace);
   return (slices == 12 && accum == 42) ? 0 : 1;
 }

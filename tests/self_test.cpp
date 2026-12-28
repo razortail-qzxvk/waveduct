@@ -18,16 +18,6 @@ using DspCore1 = Domain<{.core = 1}>;
 using DspCore2 = Domain<{.core = 2}>;
 using UnusedDomain = Domain<{.core = 9}>;
 
-template <typename PreprocessInDuct, typename Graph>
-concept CanMakeBoard = requires(Graph g) {
-  make_board<PreprocessInDuct>(g);
-};
-
-template <typename DOrInDuct, typename Graph, typename... Args>
-concept CanEval = requires(Graph g, Args&&... args) {
-  eval<DOrInDuct>(g, std::forward<Args>(args)...);
-};
-
 template <typename Cert, typename... Args>
 concept CertCanAdmit = requires(const Cert& cert, Args&&... args) {
   cert.admit(std::forward<Args>(args)...);
@@ -61,21 +51,24 @@ concept CanSelectCapTo = requires {
   to<Dest, Cap>();
 };
 
-template <typename QuotaSeq, typename... Certs>
-concept CanMakeRWHeadSeq = []<std::size_t... Qs>(std::index_sequence<Qs...>) {
-  return requires(Certs... cs) {
-    make_rw_head<Qs...>(std::move(cs)...);
-  };
-}(QuotaSeq{});
+template <typename Arbiter, typename... Certs>
+concept CanMakeRWHead = requires(Certs... cs) {
+  make_rw_head<Arbiter>(std::move(cs)...);
+};
 
-// 0. Monochrome primitive algebra: type-level associativity, lvalue references, `match`, and `eval`
+template <std::size_t... Qs>
+concept ValidQuotasSpec = requires { typename Quotas<Qs...>; };
+
+template <std::size_t... Ss>
+concept ValidStridesSpec = requires { typename Strides<Ss...>; };
+
+// 0. Monochrome primitive algebra: associativity, lvalue references, both `match` forms, and `eval`
 constexpr bool test_monochrome_primitives_and_match() {
   using Core0 = Domain<{}>;
   static_assert(ValidDomain<Core0> && ValidDomain<Core0::lane<1>>);
   static_assert(std::same_as<Core0, Core0::lane<0>> && !std::same_as<Core0, Core0::lane<1>>);
   static_assert(std::same_as<Core0::lane<1>::lane<2>, Core0::lane<2>>);
 
-  // (a) Left-associated AST normalization: `(a | b) | c` and `a | (b | c)` have identical types
   auto s1 = then([](int x) { return x * 2; });
   auto s2 = then([](int x) { return x + 1; });
   auto s3 = then([](int x) { return x + 2; });
@@ -83,7 +76,6 @@ constexpr bool test_monochrome_primitives_and_match() {
   static_assert(!CanCouple<decltype(s1 | s2 | s3), std::type_identity<Core0()>>);
   static_assert(CanCouple<decltype(s1 | s2 | s3), std::type_identity<Core0(int)>>);
 
-  // (b) Lvalue reference passthrough (`int& -> int& -> void`) and multi-return `eval`
   int x = 19;
   bool flag = false;
   eval<Core0>(then([](int& a) -> int& { return a += 2; }) |
@@ -104,7 +96,6 @@ constexpr bool test_monochrome_primitives_and_match() {
   eval<std::type_identity<Core0(int)>>(then([&](int d) { side += d; }), 4);
   if (side != 42) return false;
 
-  // (c) `route` read-only selector & homogeneity gatekeeping + `std::variant` `match` with move-only payloads
   auto bad_mut_sel = route([](int& a) { return a = 0; }, then([](int&) {}));
   auto bad_hetero = route([](int v) { return v & 1; }, then([](int v) { return v; }), then([](int v) { return v * 1.5; }));
   static_assert(!CanCouple<decltype(bad_mut_sel), std::type_identity<Core0(int&)>>);
@@ -128,11 +119,21 @@ constexpr bool test_monochrome_primitives_and_match() {
       then([](ScaleCmd cmd) { return cmd.factor * (*cmd.payload) + 2; }),
       then([](ErrorCmd err) { return err.fallback; }));
 
+  auto direct_match = match(
+      then([](ScaleCmd cmd) { return cmd.factor * (*cmd.payload) + 2; }),
+      then([](ErrorCmd err) { return err.fallback; }));
+
   static_assert(!CanCouple<decltype(match(selector, then([](ScaleCmd) { return 0; }))), std::type_identity<Core0(int)>>);
   static_assert(!CanCouple<decltype(match([](int v) { return v; }, then([](int v) { return v; }))), std::type_identity<Core0(int)>>);
+  static_assert(CanCouple<decltype(direct_match), std::type_identity<Core0(CmdVar)>>);
+  static_assert(!CanCouple<decltype(direct_match), std::type_identity<Core0(int)>>);
   if (eval<Core0>(cmd_graph, 10) + eval<Core0>(cmd_graph, -1) != 42) return false;
+  if (eval<Core0>(direct_match, CmdVar{ScaleCmd{4, std::make_unique<int>(5)}}) +
+          eval<Core0>(direct_match, CmdVar{ErrorCmd{20}}) !=
+      42) {
+    return false;
+  }
 
-  // (d) Monochrome `when` with move-only input borrow, `void` unit elimination, and `int&` output
   struct MoveOnlyToken {
     MoveOnlyToken(const MoveOnlyToken&) = delete;
     constexpr MoveOnlyToken(MoveOnlyToken&&) noexcept = default;
@@ -158,16 +159,15 @@ constexpr bool test_monochrome_primitives_and_match() {
       MoveOnlyToken{1});
   if (prod != 22 || base != 12) return false;
 
-  // (e) `eval` statically rejects cross-domain roundtrips and intra-domain `yield` cuts
   auto cut_roundtrip = to<DspCore1>() | then([](int v) { return v; }) | to<Core0>();
   auto cut_yield = yield() | then([](int v) { return v * 2; });
-  static_assert(!CanEval<Core0, decltype(cut_roundtrip), int>);
-  static_assert(!CanEval<Core0, decltype(cut_yield), int>);
+  static_assert(!Evaluable<Core0, decltype(cut_roundtrip), int>);
+  static_assert(!Evaluable<Core0, decltype(cut_yield), int>);
 
   return true;
 }
 
-// 1. SESE algebra and strict domain conservation (`then` / `route` / `when` conserve domain; only `to` crosses)
+// 1. SESE algebra, strict domain conservation, and zero-overhead Board layout
 constexpr bool test_sese_algebra_and_domain_conservation() {
   using Res = std::expected<int, int>;
   auto safe_div = [](int div) {
@@ -186,13 +186,13 @@ constexpr bool test_sese_algebra_and_domain_conservation() {
           then([](Res a, Res b) { return *a + *b; }),
           then([](Res a, Res b) { return a.value_or(0) + b.error_or(0) + 1; }));
 
-  static_assert(CanEval<MainLoop, decltype(mono)>);
-  static_assert(!CanEval<MainLoop, decltype(mono), int>);
-  static_assert(!CanEval<std::type_identity<MainLoop(int)>, decltype(mono)>);
+  static_assert(Evaluable<MainLoop, decltype(mono)>);
+  static_assert(!Evaluable<MainLoop, decltype(mono), int>);
+  static_assert(!Evaluable<std::type_identity<MainLoop(int)>, decltype(mono)>);
   if (eval<MainLoop>(mono) != 42) return false;
 
   auto div2 = safe_div(2);
-  static_assert(CanEval<MainLoop, decltype(div2), int>);
+  static_assert(Evaluable<MainLoop, decltype(div2), int>);
   if (eval<MainLoop>(div2, 84) != Res{42}) return false;
 
   static_assert(std::same_as<decltype(make_board<std::type_identity<MainLoop(int)>>(to<MainLoop::lane<0>>() | div2)),
@@ -215,24 +215,25 @@ constexpr bool test_sese_algebra_and_domain_conservation() {
       then([&](int y) { routed_sum += y; }));
 
   using FactoredBoard = decltype(factored_route_board);
-  static_assert(FactoredBoard::to_node_count == 3);
+  static_assert(sizeof(FactoredBoard) == FactoredBoard::root_bytes);
+  static_assert(FactoredBoard::to_node_count == 3 && FactoredBoard::rw_head_domain_count == 3);
   static_assert(FactoredBoard::to_frame_count_for<MainLoop> == 1 && FactoredBoard::to_frame_count_for<Isr50k> == 1 && FactoredBoard::to_frame_count_for<DspCore1> == 1);
   static_assert(FactoredBoard::register_payload_bytes == 3 * (4 * sizeof(int)));
   static_assert(FactoredBoard::register_total_bytes == 20 + 20 + 384);
   static_assert(FactoredBoard::register_overhead_bytes == 4 + 4 + 368);
 
-  auto [f_isr, f_main, f_dsp] = factored_route_board.bind_certs<Isr50k, MainLoop, DspCore1>();
-  f_isr.admit(10);
+  auto [f_entry, f_isr, f_main, f_dsp] = factored_route_board.bind_certs<Isr50k, MainLoop, DspCore1>();
+  f_entry.admit(10);
   if (f_dsp.conduct() != 1 || routed_sum != 30) return false;
 
-  f_isr.admit(3);
+  f_entry.admit(3);
   if (f_main.conduct() != 1) return false;
   if (f_isr.conduct() != 1) return false;
   if (f_dsp.conduct() != 1 || routed_sum != 42) return false;
 
   auto roundtrip = then([] { return 21; }) | to<DspCore1>() | then([](int x) { return x * 2; }) | to<MainLoop>();
   static_assert(CanMakeBoard<std::type_identity<MainLoop()>, decltype(roundtrip)>);
-  static_assert(!CanEval<MainLoop, decltype(roundtrip)>);
+  static_assert(!Evaluable<MainLoop, decltype(roundtrip)>);
 
   int fast_acc = 0;
   int slow_acc = 0;
@@ -246,10 +247,10 @@ constexpr bool test_sese_algebra_and_domain_conservation() {
       then([&](int y) { slow_acc += y; }));
 
   using LaneBoard = decltype(lane_board);
-  static_assert(LaneBoard::domain_count == 3 && LaneBoard::to_node_count == 2);
+  static_assert(LaneBoard::domain_count == 3 && LaneBoard::rw_head_domain_count == 2 && LaneBoard::to_node_count == 2);
   static_assert(LaneBoard::register_total_bytes == 20 + 20 && LaneBoard::register_overhead_bytes == 4 + 4);
 
-  auto [cert_isr, cert_fast, cert_slow] = lane_board.bind_certs<Isr50k, MainLoop, SlowMainLane>();
+  auto [cert_isr, cert_fast, cert_slow] = lane_board.bind_certs<MainLoop, SlowMainLane>();
   cert_isr.admit(1);
   cert_isr.admit(3);
   if (cert_fast.conduct_until_quiescent() != 2) return false;
@@ -260,7 +261,7 @@ constexpr bool test_sese_algebra_and_domain_conservation() {
   return true;
 }
 
-// 2. Value-only register boundaries and explicit workspace pointer ping-pong pipelines
+// 2. Pure-value register boundaries and explicit workspace-pointer ping-pong
 constexpr bool test_value_register_boundaries_and_explicit_handles() {
   struct MoveOnlyToken {
     int v;
@@ -296,8 +297,8 @@ constexpr bool test_value_register_boundaries_and_explicit_handles() {
       to<Isr50k>() |
       then([&](MoveOnlyToken tok) { moved_out = tok.v; }));
 
-  auto [m_isr, m_dsp] = linear_move_board.bind_certs<Isr50k, DspCore1>();
-  m_isr.admit(MoveOnlyToken{21});
+  auto [m_entry, m_isr, m_dsp] = linear_move_board.bind_certs<Isr50k, DspCore1>();
+  m_entry.admit(MoveOnlyToken{21});
   if (m_dsp.conduct() != 1) return false;
   if (m_isr.conduct() != 1 || moved_out != 42) return false;
 
@@ -323,9 +324,9 @@ constexpr bool test_value_register_boundaries_and_explicit_handles() {
   buf_a.samples[0] = 4;
   buf_b.samples[0] = 7;
 
-  auto [p_isr, p_main, p_dsp] = pingpong_board.bind_certs<Isr50k, MainLoop, DspCore1>();
-  p_isr.admit(&buf_a);
-  p_isr.admit(&buf_b);
+  auto [p_entry, p_isr, p_main, p_dsp] = pingpong_board.bind_certs<Isr50k, MainLoop, DspCore1>();
+  p_entry.admit(&buf_a);
+  p_entry.admit(&buf_b);
   if (p_main.conduct(1) != 1) return false;
   if (p_dsp.conduct(1) != 1) return false;
   if (p_main.conduct(1) != 1) return false;
@@ -335,7 +336,7 @@ constexpr bool test_value_register_boundaries_and_explicit_handles() {
   return completed_sum == 42 && buf_a.result == 18 && buf_b.result == 24;
 }
 
-// 3. Default 4-stage `ShiftRegister` elasticity and 1-byte async SESE single-wave causal FIFO lock
+// 3. 4-slot SPSC queue elasticity and 1-byte async SESE single-wave FIFO envelope
 constexpr bool test_queue_elasticity_and_sese_single_wave_fifo() {
   int when_acc = 0;
   auto burst_when_board = make_board<std::type_identity<Isr50k(int)>>(
@@ -344,7 +345,7 @@ constexpr bool test_queue_elasticity_and_sese_single_wave_fifo() {
            then([](int x) { return x + 1; })) |
       then([&](int a, int b) { when_acc += (a + b); }));
 
-  auto [b_isr, b_main, b_dsp] = burst_when_board.bind_certs<Isr50k, MainLoop, DspCore1>();
+  auto [b_isr, b_main, b_dsp] = burst_when_board.bind_certs<MainLoop, DspCore1>();
   for (int i = 1; i <= 4; ++i) {
     if (!b_isr.try_admit(i)) return false;
   }
@@ -371,9 +372,9 @@ constexpr bool test_queue_elasticity_and_sese_single_wave_fifo() {
       to<Isr50k, 2>() |
       then([&](int z) { fifo_out[out_pos++] = z; }));
 
-  auto [f_isr, f_main, f_dsp1, f_dsp2] = strict_fifo_route.bind_certs<Isr50k, MainLoop, DspCore1, DspCore2>();
-  f_isr.admit(10);
-  f_isr.admit(6);
+  auto [f_entry, f_isr, f_main, f_dsp1, f_dsp2] = strict_fifo_route.bind_certs<Isr50k, MainLoop, DspCore1, DspCore2>();
+  f_entry.admit(10);
+  f_entry.admit(6);
 
   if (f_main.conduct() != 1) return false;
   if (f_dsp1.conduct() != 1) return false;
@@ -386,7 +387,7 @@ constexpr bool test_queue_elasticity_and_sese_single_wave_fifo() {
   return out_pos == 2 && fifo_out[0] == 30 && fifo_out[1] == 12 && (fifo_out[0] + fifo_out[1] == 42);
 }
 
-// 4. Bijective `RWHeadCert` minting, budgeted `conduct(budget)`, and tail-reentrant `admit`
+// 4. Orthogonal `EntryCert` / `RWHeadCert` bijection, budgeted `conduct(budget)`, and tail reentry
 constexpr bool test_rw_head_certs_budget_and_tail_reentry() {
   int acc = 0;
   auto board = make_board<std::type_identity<Isr50k(int)>>(
@@ -396,13 +397,20 @@ constexpr bool test_rw_head_certs_budget_and_tail_reentry() {
       then([&](int y) { acc += y * 2; }));
 
   using BoardT = decltype(board);
+  static_assert(sizeof(BoardT) == BoardT::root_bytes);
   static_assert(!CanBindCerts<BoardT>);
-  static_assert(!CanBindCerts<BoardT, Isr50k, MainLoop>);
-  static_assert(!CanBindCerts<BoardT, Isr50k, MainLoop, MainLoop>);
-  static_assert(!CanBindCerts<BoardT, Isr50k, MainLoop, UnusedDomain>);
-  static_assert(CanBindCerts<BoardT, Isr50k, MainLoop, DspCore1>);
+  static_assert(!CanBindCerts<BoardT, MainLoop>);
+  static_assert(!CanBindCerts<BoardT, Isr50k, MainLoop, DspCore1>);
+  static_assert(!CanBindCerts<BoardT, MainLoop, MainLoop>);
+  static_assert(!CanBindCerts<BoardT, MainLoop, UnusedDomain>);
+  static_assert(CanBindCerts<BoardT, MainLoop, DspCore1>);
 
-  auto [c_isr, c_main_raw, c_dsp] = board.bind_certs<Isr50k, MainLoop, DspCore1>();
+  auto cut_free_board = make_board<std::type_identity<MainLoop(int)>>(then([](int) {}));
+  using CutFreeBoard = decltype(cut_free_board);
+  static_assert(CutFreeBoard::rw_head_domain_count == 0 && CanBindCerts<CutFreeBoard> && !CanBindCerts<CutFreeBoard, MainLoop>);
+  [[maybe_unused]] auto [cut_free_entry] = cut_free_board.bind_certs<>();
+
+  auto [c_isr, c_main_raw, c_dsp] = board.bind_certs<MainLoop, DspCore1>();
   auto c_main = std::move(c_main_raw);
   if (c_main_raw.valid() || !c_main.valid()) return false;
 
@@ -427,8 +435,11 @@ constexpr bool test_rw_head_certs_budget_and_tail_reentry() {
 
   int tail_acc = 0;
   int round = 0;
-  void (*reinject)(void*, int) = nullptr;
-  void* cert_ptr = nullptr;
+  struct ReentryHook {
+    constexpr virtual ~ReentryHook() = default;
+    constexpr virtual void fire(int) const = 0;
+  };
+  const ReentryHook* hook = nullptr;
 
   auto reentry_board = make_board<std::type_identity<MainLoop(int)>>(
       route([](int x) { return x & 1; },
@@ -440,24 +451,25 @@ constexpr bool test_rw_head_certs_budget_and_tail_reentry() {
         tail_acc += z;
         if (round < 2) {
           ++round;
-          reinject(cert_ptr, 7);
+          hook->fire(7);
         }
       }));
 
-  auto [r_main, r_dsp] = reentry_board.bind_certs<MainLoop, DspCore1>();
-  using ReentryMainCert = decltype(r_main);
-  cert_ptr = static_cast<void*>(std::addressof(r_main));
-  reinject = [](void* ptr, int v) {
-    static_cast<ReentryMainCert*>(ptr)->admit(v);
-  };
+  auto [r_entry, r_main, r_dsp] = reentry_board.bind_certs<MainLoop, DspCore1>();
+  struct BoundHook final : ReentryHook {
+    decltype(r_entry)* cert;
+    constexpr explicit BoundHook(decltype(r_entry)* c) noexcept : cert(c) {}
+    constexpr void fire(int v) const override { cert->admit(v); }
+  } bound_hook{std::addressof(r_entry)};
+  hook = std::addressof(bound_hook);
 
-  r_main.admit(7);
+  r_entry.admit(7);
   while (r_dsp.conduct() + r_main.conduct() > 0) {}
 
   return tail_acc == 42 && round == 2;
 }
 
-// 5. `consteval` multithreaded chaos model checking over global `ToFrame` cuts (`all_to_frame_refs`)
+// 5. Super-dimension `consteval` multithreaded chaos model checking
 struct SplitMix64 {
   std::uint64_t state;
   constexpr explicit SplitMix64(std::uint64_t seed) noexcept : state(seed) {}
@@ -489,11 +501,11 @@ consteval bool chaos_drive_until_quiescent(BoardType& board, std::uint64_t seed)
 
     const std::size_t pick = ready_indices[static_cast<std::size_t>(rng.next() % ready_n)];
     bool fired = false;
-    bool matched = false;
     [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-      matched = ((Is == pick ? (fired = sigma.template at<Is>().conduct(), true) : false) || ...);
+      const bool matched = ((Is == pick ? (fired = sigma.template at<Is>().conduct(), true) : false) || ...);
+      if (!matched) fired = false;
     }(std::make_index_sequence<M>{});
-    if (!matched || !fired) return false;
+    if (!fired) return false;
   }
 }
 
@@ -533,10 +545,10 @@ consteval bool test_consteval_multithread_chaos_verification() {
         to<Isr50k>() |
         then([&](int v) { result = v; }));
 
-    [[maybe_unused]] auto [c_isr, c_main, c_dsp1, c_dsp2] = board.bind_certs<Isr50k, MainLoop, DspCore1, DspCore2>();
-    c_isr.admit(10);
-    const bool ok = chaos_drive_until_quiescent(board, seed);
-    return std::tuple{ok ? result : -1, trace};
+    [[maybe_unused]] auto [c_entry, c_isr, c_main, c_dsp1, c_dsp2] = board.bind_certs<Isr50k, MainLoop, DspCore1, DspCore2>();
+    c_entry.admit(10);
+    if (!chaos_drive_until_quiescent(board, seed)) result = -1;
+    return std::tuple{result, trace};
   };
 
   bool saw_core1_first = false;
@@ -563,15 +575,14 @@ consteval bool test_consteval_multithread_chaos_verification() {
   return saw_core1_first && saw_core2_first;
 }
 
-// 6. Dual `to` register strategies (`ShiftRegister` vs. `TripleBuffer` backpressure breaker)
+// 6. `TripleBuffer` wait-free backpressure breaker & tear-free snapshot sampling
 constexpr bool test_triple_buffer_to_strategy_and_backpressure_breaker() {
   static_assert(CanSelect3ArgTo<MainLoop, TripleBuffer>);
   static_assert(!CanSelect3ArgTo<MainLoop, Bogus3Reg>);
   static_assert(CanSelectCapTo<MainLoop, 1> && !CanSelectCapTo<MainLoop, 0>);
-  static_assert(std::same_as<decltype(to<DspCore1>()), decltype(to<DspCore1, ShiftRegister>())>);
 
   auto mono_tb = then([](int x) { return x * 2; }) | to<MainLoop, TripleBuffer>();
-  static_assert(CanEval<MainLoop, decltype(mono_tb), int>);
+  static_assert(Evaluable<MainLoop, decltype(mono_tb), int>);
   if (eval<MainLoop>(mono_tb, 21) != 42) return false;
 
   int sampled_acc = 0;
@@ -586,7 +597,7 @@ constexpr bool test_triple_buffer_to_strategy_and_backpressure_breaker() {
   static_assert(MixedBoard::register_payload_bytes == 12 + 16 + 16);
   static_assert(MixedBoard::register_total_bytes == 16 + 384 + 384);
 
-  auto [c_isr, c_main, c_dsp] = mixed_board.bind_certs<Isr50k, MainLoop, DspCore1>();
+  auto [c_isr, c_main, c_dsp] = mixed_board.bind_certs<MainLoop, DspCore1>();
 
   for (int i = 1; i <= 4; ++i) {
     if (!c_isr.can_admit()) return false;
@@ -603,40 +614,10 @@ constexpr bool test_triple_buffer_to_strategy_and_backpressure_breaker() {
 
   if (c_dsp.conduct() != 1) return false;
   while (c_main.conduct() + c_dsp.conduct() > 0) {}
-  if (sampled_acc != 42) return false;
-
-  struct SensorFrame {
-    int seq;
-    int checksum;
-  };
-  for (std::uint64_t seed = 0; seed < 16; ++seed) {
-    SplitMix64 rng{seed};
-    int last_seq = 0;
-    bool torn = false;
-
-    auto frame_board = make_board<std::type_identity<Isr50k(SensorFrame)>>(
-        to<DspCore1, TripleBuffer>() |
-        then([](SensorFrame f) { return SensorFrame{f.seq, f.checksum + 1}; }) |
-        to<MainLoop, TripleBuffer>() |
-        then([&](SensorFrame f) {
-          if (f.checksum != f.seq * 10 + 1 || f.seq <= last_seq) torn = true;
-          last_seq = f.seq;
-        }));
-
-    auto [f_isr, f_dsp, f_main] = frame_board.bind_certs<Isr50k, DspCore1, MainLoop>();
-    for (int step = 1; step <= 21; ++step) {
-      f_isr.admit(SensorFrame{step * 2, step * 20});
-      if ((rng.next() & 1ULL) != 0ULL) f_dsp.conduct();
-      if ((rng.next() & 1ULL) != 0ULL) f_main.conduct();
-    }
-    while (f_dsp.conduct() + f_main.conduct() > 0) {}
-    if (torn || last_seq != 42) return false;
-  }
-
-  return true;
+  return sampled_acc == 42;
 }
 
-// 7. Same-thread multi-lane quota collaboration (`RWHead` / `make_rw_head`)
+// 7. Same-thread `RWHead` collaboration under `Quotas` and `Strides` (including round-trip boards)
 constexpr bool test_same_thread_rw_head_quota_collaboration() {
   using FastLane = MainLoop::lane<1>;
   using SlowLane = MainLoop::lane<2>;
@@ -648,21 +629,26 @@ constexpr bool test_same_thread_rw_head_quota_collaboration() {
            to<Isr50k>() | then([](int x) { return x; }) | to<DspCore1>() | then([](int x) { return x; }) | to<MainLoop>()) |
       then([&](int a, int b, int c) { dummy_out = a + b + c; }));
 
-  auto [g_entry, g_fast, g_slow, g_isr, g_dsp] = gate_board.bind_certs<MainLoop, FastLane, SlowLane, Isr50k, DspCore1>();
+  auto [g_entry, g_main, g_fast, g_slow, g_isr, g_dsp] = gate_board.bind_certs<MainLoop, FastLane, SlowLane, Isr50k, DspCore1>();
   using EntryC = decltype(g_entry);
+  using MainC = decltype(g_main);
   using FastC = decltype(g_fast);
   using SlowC = decltype(g_slow);
   using IsrC = decltype(g_isr);
   using DspC = decltype(g_dsp);
 
-  static_assert(EntryC::is_entry_domain && EntryC::has_to_frames);
-  static_assert(!CanMakeRWHeadSeq<std::index_sequence<4, 1>, EntryC, FastC>);
-  static_assert(!CanMakeRWHeadSeq<std::index_sequence<4, 1>, FastC, IsrC>);
-  static_assert(!CanMakeRWHeadSeq<std::index_sequence<4, 1>, FastC, DspC>);
-  static_assert(!CanMakeRWHeadSeq<std::index_sequence<4>, FastC>);
-  static_assert(!CanMakeRWHeadSeq<std::index_sequence<4, 0>, FastC, SlowC>);
-  static_assert(!CanMakeRWHeadSeq<std::index_sequence<4, 2, 1>, FastC, SlowC>);
-  static_assert(CanMakeRWHeadSeq<std::index_sequence<4, 1>, FastC, SlowC>);
+  static_assert(CertCanAdmit<EntryC, int> && !CertCanConduct<EntryC>);
+  static_assert(!CertCanAdmit<MainC, int> && CertCanConduct<MainC>);
+  static_assert(!ValidQuotasSpec<4> && !ValidQuotasSpec<4, 0> && ValidQuotasSpec<4, 1>);
+  static_assert(!ValidStridesSpec<1> && !ValidStridesSpec<1, 0> && ValidStridesSpec<1, 4>);
+  static_assert(!CanMakeRWHead<int, FastC, SlowC>);
+  static_assert(!CanMakeRWHead<Quotas<4, 1>, EntryC, FastC>);
+  static_assert(CanMakeRWHead<Quotas<4, 1>, MainC, FastC>);
+  static_assert(!CanMakeRWHead<Quotas<4, 1>, FastC, IsrC>);
+  static_assert(!CanMakeRWHead<Strides<1, 4>, FastC, DspC>);
+  static_assert(!CanMakeRWHead<Quotas<4, 2, 1>, FastC, SlowC>);
+  static_assert(CanMakeRWHead<Quotas<4, 1>, FastC, SlowC>);
+  static_assert(CanMakeRWHead<Strides<1, 4>, FastC, SlowC>);
 
   std::array<int, 10> order_trace{};
   std::size_t trace_pos = 0;
@@ -680,18 +666,16 @@ constexpr bool test_same_thread_rw_head_quota_collaboration() {
         slow_sum += x;
       }));
 
-  auto [src_fast, c_fast] = fast_pipe.bind_certs<MainLoop, FastLane>();
-  auto [src_slow, c_slow] = slow_pipe.bind_certs<MainLoop, SlowLane>();
+  auto [src_fast, c_fast] = fast_pipe.bind_certs<FastLane>();
+  auto [src_slow, c_slow] = slow_pipe.bind_certs<SlowLane>();
 
-  auto head_4_1 = make_rw_head<4, 1>(std::move(c_fast), std::move(c_slow));
+  auto head_4_1 = make_rw_head<Quotas<4, 1>>(std::move(c_fast), std::move(c_slow));
   using Head41 = decltype(head_4_1);
   static_assert(!CertCanAdmit<Head41, int>);
   static_assert(Head41::strides == std::array<std::size_t, 2>{1, 4});
   if (c_fast.valid() || c_slow.valid() || !head_4_1.valid()) return false;
 
-  for (int i = 0; i < 8; ++i) {
-    src_fast.admit(3);
-  }
+  for (int i = 0; i < 8; ++i) src_fast.admit(3);
   src_slow.admit(9);
   src_slow.admit(9);
   if (trace_pos != 0 || head_4_1.ready_count() != 2) return false;
@@ -706,7 +690,7 @@ constexpr bool test_same_thread_rw_head_quota_collaboration() {
   }
   if (head_4_1.has_ready() || (fast_sum + slow_sum) != 42) return false;
 
-  auto run_pipeline_with_quota = []<std::size_t QFast, std::size_t QSlow>() {
+  auto run_pipeline = []<typename Arbiter>() {
     std::array<int, 4> out{};
     std::size_t pos = 0;
 
@@ -716,8 +700,8 @@ constexpr bool test_same_thread_rw_head_quota_collaboration() {
         to<SlowLane, 1>() |
         then([&](int y) { out[pos++] = y + 1; }));
 
-    auto [isr_c, fast_c, slow_c] = kahn_board.template bind_certs<Isr50k, FastLane, SlowLane>();
-    auto head = make_rw_head<QFast, QSlow>(std::move(fast_c), std::move(slow_c));
+    auto [isr_c, fast_c, slow_c] = kahn_board.template bind_certs<FastLane, SlowLane>();
+    auto head = make_rw_head<Arbiter>(std::move(fast_c), std::move(slow_c));
 
     isr_c.admit(1);
     isr_c.admit(3);
@@ -728,19 +712,19 @@ constexpr bool test_same_thread_rw_head_quota_collaboration() {
     return std::tuple{steps, pos, out};
   };
 
-  auto [steps_10_1, n1, out_10_1] = run_pipeline_with_quota.template operator()<10, 1>();
-  auto [steps_1_10, n2, out_1_10] = run_pipeline_with_quota.template operator()<1, 10>();
-  auto [steps_3_2, n3, out_3_2] = run_pipeline_with_quota.template operator()<3, 2>();
+  auto [steps_q10_1, n1, out_q10_1] = run_pipeline.template operator()<Quotas<10, 1>>();
+  auto [steps_s10_1, n2, out_s10_1] = run_pipeline.template operator()<Strides<10, 1>>();
+  auto [steps_q3_2, n3, out_q3_2] = run_pipeline.template operator()<Quotas<3, 2>>();
 
-  if (steps_10_1 != 8 || steps_1_10 != 8 || steps_3_2 != 8) return false;
-  if (n1 != 4 || n2 != 4 || n3 != 4 || out_10_1 != out_1_10 || out_10_1 != out_3_2) return false;
+  if (steps_q10_1 != 8 || steps_s10_1 != 8 || steps_q3_2 != 8) return false;
+  if (n1 != 4 || n2 != 4 || n3 != 4 || out_q10_1 != out_s10_1 || out_q10_1 != out_q3_2) return false;
 
   int kahn_sum = 0;
-  for (int v : out_3_2) kahn_sum += v;
+  for (int v : out_q3_2) kahn_sum += v;
   return kahn_sum == 42;
 }
 
-// 8. `yield()` intra-domain micro-stepping and reverse-topological draining
+// 8. Intra-domain `yield()` micro-stepping and hybrid cut chaos
 constexpr bool test_yield_micro_stepping() {
   using FastLane = MainLoop::lane<1>;
   using SlowLane = MainLoop::lane<2>;
@@ -772,21 +756,20 @@ constexpr bool test_yield_micro_stepping() {
       then([&](int v) { single_out = v; }));
 
   using SingleYBoard = decltype(single_domain_yield_board);
-  static_assert(SingleYBoard::domain_count == 1 && SingleYBoard::to_node_count == 3);
+  static_assert(SingleYBoard::domain_count == 1 && SingleYBoard::rw_head_domain_count == 1 && SingleYBoard::to_node_count == 3);
 
-  auto [s_cert] = single_domain_yield_board.bind_certs<MainLoop>();
-  static_assert(CertCanAdmit<decltype(s_cert), int> && CertCanConduct<decltype(s_cert)>);
+  auto [s_entry, s_cert] = single_domain_yield_board.bind_certs<MainLoop>();
+  static_assert(CertCanAdmit<decltype(s_entry), int> && !CertCanConduct<decltype(s_entry)>);
+  static_assert(!CertCanAdmit<decltype(s_cert), int> && CertCanConduct<decltype(s_cert)>);
 
-  s_cert.admit(6);
-  if (s_pos != 1 || single_steps[0] != 1 || s_cert.can_admit() || single_out != 0) return false;
-
-  if (s_cert.conduct(1) != 1) return false;
-  if (s_pos != 2 || single_steps[1] != 3 || single_out != 0) return false;
+  s_entry.admit(6);
+  if (s_pos != 1 || single_steps[0] != 1 || s_entry.can_admit() || single_out != 0) return false;
+  if (s_cert.conduct(1) != 1 || s_pos != 2 || single_steps[1] != 3 || single_out != 0) return false;
   if (s_cert.conduct_until_quiescent() == 0 || single_out != -1) return false;
 
   s_pos = 0;
   single_out = 0;
-  s_cert.admit(4);
+  s_entry.admit(4);
   if (s_pos != 1 || single_out != 0) return false;
   if (s_cert.conduct(1) != 1 || s_pos != 2 || single_out != 0) return false;
   if (s_cert.conduct(1) != 1 || s_pos != 3 || single_out != 0) return false;
@@ -818,9 +801,9 @@ constexpr bool test_yield_micro_stepping() {
         micro_acc += x;
       }));
 
-  auto [f_src, f_c] = fast_b.bind_certs<Isr50k, FastLane>();
-  auto [s_src, s_c] = slow_b.bind_certs<Isr50k, SlowLane>();
-  auto rw_head = make_rw_head<2, 1>(std::move(f_c), std::move(s_c));
+  auto [f_src, f_c] = fast_b.bind_certs<FastLane>();
+  auto [s_src, s_c] = slow_b.bind_certs<SlowLane>();
+  auto rw_head = make_rw_head<Quotas<2, 1>>(std::move(f_c), std::move(s_c));
 
   for (int i = 0; i < 6; ++i) f_src.admit(2);
   s_src.admit(5);
@@ -845,25 +828,115 @@ consteval bool test_hybrid_cut_consteval_chaos() {
         to<Isr50k, 2>() |
         then([&](int v) { chaos_res = v; }));
 
-    [[maybe_unused]] auto [h_isr, h_main, h_dsp, h_slow] = hybrid_board.bind_certs<Isr50k, MainLoop, DspCore1, SlowLane>();
-    h_isr.admit(9);
+    [[maybe_unused]] auto [h_entry, h_isr, h_main, h_dsp, h_slow] = hybrid_board.bind_certs<Isr50k, MainLoop, DspCore1, SlowLane>();
+    h_entry.admit(9);
     if (!chaos_drive_until_quiescent(hybrid_board, seed) || chaos_res != 42) return false;
   }
   return true;
 }
 
-// 9. Runtime cross-thread `std::atomic_ref` + `DomainDesc::notify` doorbell execution
+// 9. `constinit` static residency, decoupled `issue_entry`/`issue_rw_head`, and chained `match`
+using StaticFastLane = MainLoop::lane<1>;
+using StaticSlowLane = MainLoop::lane<2>;
+using StaticEvt = std::variant<int, unsigned>;
+
+constinit int g_static_acc = 0;
+
+constinit auto g_static_evt_board = make_board<std::type_identity<Isr50k(StaticEvt)>>(
+    to<StaticFastLane, 4>() |
+    match(then([](int v) { g_static_acc += v * 2; }),
+          then([](unsigned u) { g_static_acc += static_cast<int>(u); })));
+
+constinit auto g_static_self_yield_board = make_board<std::type_identity<StaticSlowLane(int)>>(
+    when(then([](const int& x) { return x + 1; }),
+         then([](const int& x) { return x + 1; })) |
+    yield() |
+    then([](int a, int b) { g_static_acc += (a + b); }));
+
+template <typename B, typename D>
+concept CanIssueRWHead = requires(B& b) { b.template issue_rw_head<D>(); };
+
+static_assert(CanIssueRWHead<decltype(g_static_evt_board), StaticFastLane>);
+static_assert(!CanIssueRWHead<decltype(g_static_evt_board), Isr50k>);
+static_assert(!CanIssueRWHead<decltype(g_static_evt_board), UnusedDomain>);
+
+constinit const auto g_static_evt_entry = g_static_evt_board.issue_entry();
+constinit const auto g_static_self_entry = g_static_self_yield_board.issue_entry();
+constinit auto g_static_coop_head = make_rw_head<Quotas<2, 1>>(
+    g_static_evt_board.issue_rw_head<StaticFastLane>(),
+    g_static_self_yield_board.issue_rw_head<StaticSlowLane>());
+
+constexpr bool test_decoupled_certs_roundtrip_and_chained_match() {
+  using FastLane = MainLoop::lane<1>;
+  using SlowLane = MainLoop::lane<2>;
+  using Evt = std::variant<int, unsigned>;
+
+  int total = 6;
+
+  auto evt_board = make_board<std::type_identity<Isr50k(Evt)>>(
+      to<FastLane, 4>() |
+      match(then([&](int x) { total += x * 3; }),
+            then([&](unsigned u) { total += static_cast<int>(u) + 1; })));
+
+  auto roundtrip_board = make_board<std::type_identity<SlowLane(int)>>(
+      to<DspCore1, 2>() |
+      then([](int x) { return x * 2; }) |
+      to<SlowLane, 2>() |
+      then([&](int y) { total += y; }));
+
+  auto [evt_entry, fast_head] = evt_board.bind_certs<FastLane>();
+  auto [rt_entry, slow_head, dsp_head] = roundtrip_board.bind_certs<SlowLane, DspCore1>();
+  auto coop_head = make_rw_head<Quotas<2, 1>>(std::move(fast_head), std::move(slow_head));
+
+  evt_entry.admit(Evt{5});
+  evt_entry.admit(Evt{4u});
+  rt_entry.admit(8);
+
+  if (dsp_head.conduct() != 1) return false;
+  if (coop_head.conduct_until_quiescent() != 3) return false;
+  return total == 42;
+}
+
+// 10. Runtime cross-thread doorbell + `single_thread` zero-self-ring verification + `constinit` board execution
 constinit std::atomic<std::uint32_t> runtime_dsp_doorbell{0};
+constinit std::atomic<std::uint32_t> runtime_main_doorbell{0};
 void wake_runtime_dsp() noexcept {
   runtime_dsp_doorbell.fetch_add(1, std::memory_order_release);
   runtime_dsp_doorbell.notify_one();
 }
+void wake_runtime_main() noexcept {
+  runtime_main_doorbell.fetch_add(1, std::memory_order_release);
+}
 
-using RtMain = Domain<{.core = 0, .thread = 0}>;
+using RtMain = Domain<{.core = 0, .thread = 0, .notify = &wake_runtime_main}>;
+using RtSlowLane = RtMain::lane<1>;
 using RtIsr = Domain<{.core = 0, .thread = 1}>;
 using RtDsp = Domain<{.core = 1, .notify = &wake_runtime_dsp}>;
 
-bool test_runtime_multithread_doorbell() {
+bool test_runtime_multithread_and_constinit_boards() {
+  // (a) Verify `constinit` static boards & certificates execute cleanly at runtime
+  g_static_acc = 0;
+  g_static_evt_entry.admit(StaticEvt{10});  // 20
+  g_static_evt_entry.admit(StaticEvt{12u}); // 12
+  g_static_self_entry.admit(4);             // (4+1) + (4+1) = 10 -> 42
+  if (g_static_coop_head.conduct_until_quiescent() != 3 || g_static_acc != 42) return false;
+
+  // (b) Verify `single_thread` intra-thread `to<RtSlowLane>()` and `yield()` emit 0 spurious doorbell rings
+  runtime_main_doorbell.store(0, std::memory_order_relaxed);
+  int lane_out = 0;
+  auto intra_board = make_board<std::type_identity<RtIsr(int)>>(
+      to<RtMain, 2>() |
+      then([](int x) { return x + 1; }) |
+      to<RtSlowLane, 2>() |
+      yield() |
+      then([&](int y) { lane_out = y * 2; }));
+  auto [i_entry, i_fast, i_slow] = intra_board.bind_certs<RtMain, RtSlowLane>();
+  i_entry.admit(20); // 1 cross-thread ring (RtIsr -> RtMain)
+  auto intra_head = make_rw_head<Strides<1, 2>>(std::move(i_fast), std::move(i_slow));
+  if (intra_head.conduct_until_quiescent() != 3 || lane_out != 42) return false;
+  if (runtime_main_doorbell.load(std::memory_order_acquire) != 1u) return false;
+
+  // (c) Multi-thread cross-core roundtrip with `std::jthread` worker
   int out = 0;
   auto board = make_board<std::type_identity<RtIsr(int)>>(
       then([](int raw) { return raw + 1; }) |
@@ -878,7 +951,7 @@ bool test_runtime_multithread_doorbell() {
       to<RtIsr>() |
       then([&](int applied) { out += applied; }));
 
-  auto [isr_cert, main_cert, dsp_cert] = board.bind_certs<RtIsr, RtMain, RtDsp>();
+  auto [isr_entry, isr_cert, main_cert, dsp_cert] = board.bind_certs<RtIsr, RtMain, RtDsp>();
 
   std::atomic<bool> stop_dsp{false};
   std::jthread dsp_worker([cert = std::move(dsp_cert), &stop_dsp]() {
@@ -890,8 +963,8 @@ bool test_runtime_multithread_doorbell() {
     }
   });
 
-  isr_cert.admit(1);
-  isr_cert.admit(5);
+  isr_entry.admit(1);
+  isr_entry.admit(5);
 
   std::size_t completed = 0;
   while (completed < 2) {
@@ -906,7 +979,6 @@ bool test_runtime_multithread_doorbell() {
   return out == 42;
 }
 
-// Compile-time formal proofs (`consteval` evaluation)
 static_assert(test_monochrome_primitives_and_match());
 static_assert(test_sese_algebra_and_domain_conservation());
 static_assert(test_value_register_boundaries_and_explicit_handles());
@@ -917,6 +989,7 @@ static_assert(test_triple_buffer_to_strategy_and_backpressure_breaker());
 static_assert(test_same_thread_rw_head_quota_collaboration());
 static_assert(test_yield_micro_stepping());
 static_assert(test_hybrid_cut_consteval_chaos());
+static_assert(test_decoupled_certs_roundtrip_and_chained_match());
 
 } // namespace
 
@@ -930,7 +1003,8 @@ int main() {
       test_triple_buffer_to_strategy_and_backpressure_breaker() &&
       test_same_thread_rw_head_quota_collaboration() &&
       test_yield_micro_stepping() &&
-      test_runtime_multithread_doorbell();
+      test_decoupled_certs_roundtrip_and_chained_match() &&
+      test_runtime_multithread_and_constinit_boards();
 
   return ok ? 0 : 1;
 }

@@ -4,11 +4,13 @@
 
 export module waveduct:super;
 export import :eval;
+export import cooldown_arbiter;
 import std;
 
 // Super-dimension board materialization, compile-time post-order DAG DFS (`ExtractUriSet`),
-// local backpressure readiness probing (`LocalReady`), bijective domain capability
-// certificates (`RWHeadCert`), and same-thread multi-lane quota scheduling (`RWHead`).
+// local backpressure readiness probing (`LocalReady`), orthogonal linear capability tokens
+// (`EntryCert` for pulse admission, `RWHeadCert` for cut conduction), and same-thread
+// multi-lane cooldown scheduling (`RWHead<Arbiter, Certs...>`).
 
 namespace waveduct {
 
@@ -131,6 +133,10 @@ template <typename Set, ValidDomain TargetDomain>
 using FilterUriSet = decltype([]<typename... FrameUris>(TypeList<FrameUris...>) {
   return TypeLists<std::conditional_t<std::same_as<typename FrameUris::Type::DestDomain, TargetDomain>, TypeList<FrameUris>, TypeList<>>...>{};
 }(Set{}));
+template <typename Root>
+using UriSetOf = typename ExtractUriSet<Root>::Type;
+template <typename Root, ValidDomain TargetDomain>
+using UriSetForRoot = FilterUriSet<UriSetOf<Root>, TargetDomain>;
 
 // Non-destructive downstream readiness probe across a synchronous local segment:
 // verifies that no intervening async SESE envelope is busy and every reachable
@@ -168,7 +174,7 @@ class ToFrameRef {
 
 public:
   using Type = typename FrameUri::Type;
-  constexpr explicit ToFrameRef(Root* root) noexcept : root(root) {}
+  constexpr explicit ToFrameRef(Root* root_ptr) noexcept : root(root_ptr) {}
   [[nodiscard]] constexpr bool ready() const noexcept { return can_push_to_downstream(frame()); }
   constexpr bool conduct() const { return try_push_to_downstream(frame()); }
 };
@@ -181,13 +187,13 @@ class ToFrameRefSet<Root, TypeList<FrameUris...>> {
 
 public:
   static constexpr std::size_t size = sizeof...(FrameUris);
-  constexpr explicit ToFrameRefSet(Root* root) noexcept : root(root) {}
+  constexpr explicit ToFrameRefSet(Root* root_ptr) noexcept : root(root_ptr) {}
 
   template <std::size_t I>
     requires(I < size)
   [[nodiscard]]
   constexpr auto at() const noexcept {
-    return ToFrameRef<Root, FrameUris... [I]> { root };
+    return ToFrameRef<Root, FrameUris... [I]>{root};
   }
 
   template <typename Fn>
@@ -238,18 +244,14 @@ public:
   }
 };
 
-// Move-only linear capability token granting exclusive driving rights for domain `D`:
-// - Exposes `admit` / `try_admit` / `can_admit` iff `D == BoardType::EntryDomain`.
-// - Exposes `conduct` / `has_ready` / `ready_count` iff `D` owns destination `ToFrame` cuts.
-export template <typename BoardType, ValidDomain D>
-class RWHeadCert {
+// Move-only linear capability token granting exclusive entry pulse-admission rights
+// (`can_admit` / `try_admit` / `admit`), decoupled from `Board` container types.
+export template <ValidDuct InDuctType, typename Root>
+class EntryCert {
 public:
-  using Board = BoardType;
-  using Domain = D;
-  using RootType = typename BoardType::RootType;
-  static constexpr bool is_entry_domain = std::same_as<D, typename BoardType::EntryDomain>;
-  static constexpr std::size_t to_frame_count = BoardType::template to_frame_count_for<D>;
-  static constexpr bool has_to_frames = (to_frame_count > 0);
+  using InDuct = InDuctType;
+  using Domain = DuctDomain<InDuctType>;
+  using RootType = Root;
 
 private:
   RootType* root{nullptr};
@@ -262,7 +264,72 @@ private:
   }
 
 public:
-  constexpr explicit RWHeadCert(RootType* root) noexcept : root(root) {}
+  constexpr explicit EntryCert(RootType* root_ptr) noexcept : root(root_ptr) {}
+
+  EntryCert(const EntryCert&) = delete;
+  EntryCert& operator=(const EntryCert&) = delete;
+
+  constexpr EntryCert(EntryCert&& other) noexcept : root(std::exchange(other.root, nullptr)) {}
+
+  constexpr EntryCert& operator=(EntryCert&& other) noexcept {
+    if (this != std::addressof(other)) {
+      root = std::exchange(other.root, nullptr);
+    }
+    return *this;
+  }
+
+  [[nodiscard]] constexpr bool valid() const noexcept { return root != nullptr; }
+
+  [[nodiscard]] constexpr bool can_admit() const noexcept {
+    return LocalReady::check(require_live());
+  }
+
+  template <typename... CallArgs>
+    requires DuctAccepts<InDuct, CallArgs...>
+  constexpr bool try_admit(CallArgs&&... args) const {
+    auto& r = require_live();
+    if (!LocalReady::check(r)) return false;
+    push(r, std::forward<CallArgs>(args)...);
+    return true;
+  }
+
+  template <typename... CallArgs>
+    requires DuctAccepts<InDuct, CallArgs...>
+  constexpr void admit(CallArgs&&... args) const {
+    if (!try_admit(std::forward<CallArgs>(args)...)) [[unlikely]] {
+      trap(TrapReason::AdmitBusyViolation);
+    }
+  }
+};
+
+export template <typename Root, typename D>
+concept ValidRWHeadTarget =
+    ValidDomain<D> &&
+    (UriSetForRoot<Root, D>::size > 0);
+
+// Move-only linear capability token granting exclusive cut-conduction rights (`conduct*`)
+// over all destination `ToFrame`s belonging to domain `D`, decoupled from `Board`.
+export template <typename Root, ValidDomain D>
+  requires ValidRWHeadTarget<Root, D>
+class RWHeadCert {
+public:
+  using Domain = D;
+  using RootType = Root;
+  using UriSet = UriSetForRoot<Root, D>;
+  static constexpr std::size_t to_frame_count = UriSet::size;
+
+private:
+  RootType* root{nullptr};
+
+  [[nodiscard]] constexpr RootType& require_live() const noexcept {
+    if (root == nullptr) [[unlikely]] {
+      trap(TrapReason::CertMovedFrom);
+    }
+    return *root;
+  }
+
+public:
+  constexpr explicit RWHeadCert(RootType* root_ptr) noexcept : root(root_ptr) {}
 
   RWHeadCert(const RWHeadCert&) = delete;
   RWHeadCert& operator=(const RWHeadCert&) = delete;
@@ -278,68 +345,36 @@ public:
 
   [[nodiscard]] constexpr bool valid() const noexcept { return root != nullptr; }
 
-  [[nodiscard]] constexpr bool can_admit() const noexcept
-    requires is_entry_domain
-  { return LocalReady::check(require_live()); }
-
-  template <typename... CallArgs>
-    requires is_entry_domain && DuctAccepts<typename BoardType::InDuct, CallArgs...>
-  constexpr bool try_admit(CallArgs&&... args) const {
-    auto& r = require_live();
-    if (!LocalReady::check(r)) return false;
-    push(r, std::forward<CallArgs>(args)...);
-    return true;
+  [[nodiscard]] constexpr auto to_frame_refs() const noexcept {
+    return ToFrameRefSet<RootType, UriSet>{std::addressof(require_live())};
   }
 
-  template <typename... CallArgs>
-    requires is_entry_domain && DuctAccepts<typename BoardType::InDuct, CallArgs...>
-  constexpr void admit(CallArgs&&... args) const {
-    if (!try_admit(std::forward<CallArgs>(args)...)) [[unlikely]] {
-      trap(TrapReason::AdmitBusyViolation);
-    }
-  }
+  [[nodiscard]] constexpr bool has_ready() const noexcept { return to_frame_refs().has_ready(); }
 
-  [[nodiscard]] constexpr auto to_frame_refs() const noexcept
-    requires has_to_frames
-  { return ToFrameRefSet<RootType, typename BoardType::template UriSetFor<D>>{std::addressof(require_live())}; }
+  [[nodiscard]] constexpr std::size_t ready_count() const noexcept { return to_frame_refs().ready_count(); }
 
-  [[nodiscard]] constexpr bool has_ready() const noexcept
-    requires has_to_frames
-  { return to_frame_refs().has_ready(); }
+  constexpr std::size_t conduct() const { return to_frame_refs().conduct_once(); }
 
-  [[nodiscard]] constexpr std::size_t ready_count() const noexcept
-    requires has_to_frames
-  { return to_frame_refs().ready_count(); }
+  constexpr std::size_t conduct(std::size_t budget) const { return to_frame_refs().conduct_budget(budget); }
 
-  constexpr std::size_t conduct() const
-    requires has_to_frames
-  { return to_frame_refs().conduct_once(); }
-
-  constexpr std::size_t conduct(std::size_t budget) const
-    requires has_to_frames
-  { return to_frame_refs().conduct_budget(budget); }
-
-  constexpr std::size_t conduct_until_quiescent() const
-    requires has_to_frames
-  { return to_frame_refs().conduct_until_quiescent(); }
+  constexpr std::size_t conduct_until_quiescent() const { return to_frame_refs().conduct_until_quiescent(); }
 };
 
-// Pigeonhole bijection check: `Ds...` must match `BoardType::Domains` 1-to-1 without duplicates.
+// Pigeonhole bijection check: `Ds...` must match `BoardType::RWHeadDomains` 1-to-1 without duplicates.
 template <typename BoardType, typename... Ds>
-concept ValidCertBinding =
-    (sizeof...(Ds) >= 1) &&
+concept ValidRWHeadBinding =
     (ValidDomain<Ds> && ...) &&
-    (sizeof...(Ds) == BoardType::domain_count) &&
+    (sizeof...(Ds) == BoardType::rw_head_domain_count) &&
     (UniqueTypeList<Ds...>::size == sizeof...(Ds)) &&
-    (list_contains_v<typename BoardType::Domains, Ds> && ...);
+    (list_contains_v<typename BoardType::RWHeadDomains, Ds> && ...);
 
-// Immovable materialized software circuit board.
+// Zero-overhead passive software circuit board (`sizeof(Board) == Board::root_bytes`,
+// naturally `constinit`-capable).
 export template <ValidDuct InDuct, ValidDuct OutDuct, typename Root>
 class Board;
 template <typename DIn, typename... InArgs, typename DOut, typename... OutArgs, typename Root>
 class Board<std::type_identity<DIn(InArgs...)>, std::type_identity<DOut(OutArgs...)>, Root> {
   [[no_unique_address]] Root root;
-  bool certs_bound{false};
 
 public:
   Board(const Board&) = delete;
@@ -356,9 +391,15 @@ public:
   using ExitDomain = DOut;
   using RootType = Root;
 
-  using UriSet = typename ExtractUriSet<Root>::Type;
-  using Domains = decltype([]<typename... FrameUris>(TypeList<FrameUris...>) { return UniqueTypeList<EntryDomain, typename FrameUris::Type::DestDomain...>{}; }(UriSet{}));
+  using UriSet = UriSetOf<Root>;
+  using RWHeadDomains = decltype([]<typename... FrameUris>(TypeList<FrameUris...>) {
+    return UniqueTypeList<typename FrameUris::Type::DestDomain...>{};
+  }(UriSet{}));
+  using Domains = decltype([]<typename... FrameUris>(TypeList<FrameUris...>) {
+    return UniqueTypeList<EntryDomain, typename FrameUris::Type::DestDomain...>{};
+  }(UriSet{}));
 
+  static constexpr std::size_t rw_head_domain_count = RWHeadDomains::size;
   static constexpr std::size_t domain_count = Domains::size;
   static constexpr std::size_t to_node_count = UriSet::size;
   static constexpr std::size_t root_bytes = sizeof(Root);
@@ -366,7 +407,7 @@ public:
   static constexpr std::size_t register_total_bytes = []<typename... FrameUris>(TypeList<FrameUris...>) { return (FrameUris::Type::total_bytes() + ... + 0uz); }(UriSet{});
   static constexpr std::size_t register_overhead_bytes = register_total_bytes - register_payload_bytes;
   template <ValidDomain D>
-  using UriSetFor = FilterUriSet<UriSet, D>;
+  using UriSetFor = UriSetForRoot<Root, D>;
   template <ValidDomain D>
   static constexpr std::size_t to_frame_count_for = UriSetFor<D>::size;
 
@@ -374,16 +415,21 @@ public:
   // inaccessible at runtime so domain capability boundaries cannot be bypassed.
   [[nodiscard]] consteval auto all_to_frame_refs() noexcept { return ToFrameRefSet<Root, UriSet>{std::addressof(root)}; }
 
+  [[nodiscard]] constexpr auto issue_entry() noexcept {
+    return EntryCert<InDuct, Root>{std::addressof(root)};
+  }
+  template <ValidDomain D>
+    requires ValidRWHeadTarget<Root, D>
+  [[nodiscard]] constexpr auto issue_rw_head() noexcept {
+    return RWHeadCert<Root, D>{std::addressof(root)};
+  }
   template <ValidDomain... Ds>
-    requires ValidCertBinding<Board, Ds...>
-  [[nodiscard]] constexpr auto bind_certs() {
-    if (certs_bound) [[unlikely]] {
-      trap(TrapReason::CertAlreadyBound);
-    }
-    certs_bound = true;
-    return std::tuple<RWHeadCert<Board, Ds>...>{RWHeadCert<Board, Ds>{std::addressof(root)}...};
+    requires ValidRWHeadBinding<Board, Ds...>
+  [[nodiscard]] constexpr auto bind_certs() noexcept {
+    return std::tuple<EntryCert<InDuct, Root>, RWHeadCert<Root, Ds>...>{issue_entry(), issue_rw_head<Ds>()...};
   }
 };
+
 export template <ValidDuct PreprocessInDuct, typename Graph>
   requires CanCouple<Graph, PreprocessInDuct>
 constexpr auto make_board(Graph g) {
@@ -392,72 +438,51 @@ constexpr auto make_board(Graph g) {
   return Board<PreprocessInDuct, OutDuct, Root>(g);
 }
 
-// Same-thread multi-lane cooperative multiplexer (`RWHead`):
-// - Aggregates `>= 2` non-entry `RWHeadCert`s sharing the same physical `(core, thread)`
-//   (across distinct `Domain::lane<Id>`s on one or multiple `Board`s).
-// - Converts integer `Quotas...` into exact compile-time LCM `strides` and advances ready
-//   lanes via work-conserving relative cooldowns (higher-stride slower lanes win ties).
-template <typename T>
-constexpr bool is_rw_head_cert_v = false;
-template <typename BoardType, ValidDomain D>
-constexpr bool is_rw_head_cert_v<RWHeadCert<BoardType, D>> = true;
+export template <typename PreprocessInDuct, typename Graph>
+concept CanMakeBoard = requires(Graph g) { make_board<PreprocessInDuct>(g); };
 
-template <typename T>
-concept ValidCoopCert =
-    is_rw_head_cert_v<T> &&
-    (!T::is_entry_domain) &&
-    T::has_to_frames;
+export template <typename T>
+inline constexpr bool is_entry_cert_v = false;
+template <ValidDuct InDuct, typename Root>
+inline constexpr bool is_entry_cert_v<EntryCert<InDuct, Root>> = true;
+export template <typename T>
+concept ValidEntryCert = is_entry_cert_v<T>;
+
+export template <typename T>
+inline constexpr bool is_rw_head_cert_v = false;
+template <typename Root, ValidDomain D>
+inline constexpr bool is_rw_head_cert_v<RWHeadCert<Root, D>> = true;
+export template <typename T>
+concept ValidRWHeadCert = is_rw_head_cert_v<T>;
 
 template <typename... Certs>
 concept SamePhysicalRWHead =
     (sizeof...(Certs) >= 2) &&
-    (ValidCoopCert<Certs> && ...) &&
+    (ValidRWHeadCert<Certs> && ...) &&
     (((Certs... [0]::Domain::desc.core == Certs::Domain::desc.core) &&
       (Certs... [0]::Domain::desc.thread == Certs::Domain::desc.thread)) &&
      ...);
 
-template <std::size_t... Quotas>
-consteval bool valid_quotas() noexcept {
-  if constexpr (sizeof...(Quotas) < 2 || !((Quotas >= 1) && ...)) {
-    return false;
-  } else {
-    std::size_t acc = 1;
-    for (std::size_t q : {Quotas...}) {
-      const std::size_t g = std::gcd(acc, q);
-      const std::size_t step = acc / g;
-      if (step > std::numeric_limits<std::size_t>::max() / q) return false;
-      acc = step * q;
-    }
-    return true;
-  }
-}
-
-template <std::size_t... Quotas>
-  requires(valid_quotas<Quotas...>())
-consteval auto compute_strides() noexcept {
-  std::size_t total_lcm = 1;
-  for (std::size_t q : {Quotas...}) {
-    total_lcm = (total_lcm / std::gcd(total_lcm, q)) * q;
-  }
-  return std::array<std::size_t, sizeof...(Quotas)>{(total_lcm / Quotas)...};
-}
-
-export template <typename QuotaSeq, typename... Certs>
-class RWHead;
-
-template <std::size_t... Quotas, typename... Certs>
-  requires(sizeof...(Quotas) == sizeof...(Certs)) &&
-          (valid_quotas<Quotas...>()) &&
-          SamePhysicalRWHead<Certs...>
-class RWHead<std::index_sequence<Quotas...>, Certs...> {
+// Same-thread multi-lane cooperative multiplexer (`RWHead<Arbiter, Certs...>`):
+// - Aggregates `>= 2` `RWHeadCert`s sharing the same physical `(core, thread)`
+//   (including round-trip or self-yielding boards, since `RWHeadCert` is orthogonal to `EntryCert`).
+// - Driven by `Strides<Ss...>` or `Quotas<Qs...>` via `cooldown_arbiter`.
+export template <cooldown_arbiter::valid_arbiter Arbiter, typename... Certs>
+  requires(Arbiter::size == sizeof...(Certs)) && SamePhysicalRWHead<Certs...>
+class RWHead {
 public:
+  RWHead(const RWHead&) = delete;
+  RWHead& operator=(const RWHead&) = delete;
+  constexpr RWHead(RWHead&&) noexcept = default;
+  constexpr RWHead& operator=(RWHead&&) noexcept = default;
+
+  using ArbiterType = Arbiter;
   static constexpr std::size_t lane_count = sizeof...(Certs);
-  static constexpr std::array<std::size_t, lane_count> quotas{Quotas...};
-  static constexpr std::array<std::size_t, lane_count> strides = compute_strides<Quotas...>();
+  static constexpr auto strides = Arbiter::strides;
 
 private:
   [[no_unique_address]] ProductType<Certs...> certs;
-  std::array<std::size_t, lane_count> cooldowns{};
+  Arbiter arbiter{};
 
   constexpr void require_live() const noexcept {
     if (!valid()) [[unlikely]] {
@@ -466,89 +491,36 @@ private:
   }
 
   constexpr bool step_once() {
-    require_live();
-
-    std::array<bool, lane_count> ready{};
-    std::size_t min_cd = std::numeric_limits<std::size_t>::max();
-    bool any_ready = false;
-
-    [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-      (([&] {
-         if (certs.template get<Is>().has_ready()) {
-           ready[Is] = true;
-           any_ready = true;
-           if (cooldowns[Is] < min_cd) {
-             min_cd = cooldowns[Is];
-           }
-         }
-       }()),
-       ...);
-    }(std::make_index_sequence<lane_count>{});
-
-    if (!any_ready) return false;
-
-    if (min_cd > 0) {
-      for (std::size_t i = 0; i < lane_count; ++i) {
-        cooldowns[i] = (cooldowns[i] > min_cd) ? (cooldowns[i] - min_cd) : 0uz;
-      }
-    }
-
-    std::size_t winner = 0;
-    std::size_t best_stride = 0;
-    for (std::size_t i = 0; i < lane_count; ++i) {
-      if (ready[i] && cooldowns[i] == 0 && strides[i] > best_stride) {
-        best_stride = strides[i];
-        winner = i;
-      }
-    }
-
-    std::size_t fired = 0;
-    [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-      ((Is == winner ? (fired = certs.template get<Is>().conduct(1), 0uz) : 0uz), ...);
-    }(std::make_index_sequence<lane_count>{});
-
-    if (fired == 0) [[unlikely]] {
-      trap(TrapReason::RegisterStateCorrupted);
-    }
-    cooldowns[winner] = strides[winner];
-    return true;
+    return arbiter.step(
+        [&]<std::size_t I>(std::integral_constant<std::size_t, I>) { return certs.template get<I>().has_ready(); },
+        [&]<std::size_t I>(std::integral_constant<std::size_t, I>) {
+          if (certs.template get<I>().conduct(1) == 0) [[unlikely]] {
+            trap(TrapReason::RegisterStateCorrupted);
+          }
+        });
   }
 
 public:
   constexpr explicit RWHead(Certs&&... cs) noexcept : certs{{std::move(cs)}...} {
-    [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-      if (!(certs.template get<Is>().valid() && ...)) [[unlikely]] {
-        trap(TrapReason::CertMovedFrom);
-      }
-    }(std::make_index_sequence<lane_count>{});
+    require_live();
   }
 
-  RWHead(const RWHead&) = delete;
-  RWHead& operator=(const RWHead&) = delete;
-  constexpr RWHead(RWHead&&) noexcept = default;
-  constexpr RWHead& operator=(RWHead&&) noexcept = default;
-
   [[nodiscard]] constexpr bool valid() const noexcept {
-    return [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-      return (certs.template get<Is>().valid() && ...);
-    }(std::make_index_sequence<lane_count>{});
+    return certs.apply([](const auto&... cs) { return (cs.valid() && ...); });
   }
 
   [[nodiscard]] constexpr bool has_ready() const noexcept {
     require_live();
-    return [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-      return (certs.template get<Is>().has_ready() || ...);
-    }(std::make_index_sequence<lane_count>{});
+    return certs.apply([](const auto&... cs) { return (cs.has_ready() || ...); });
   }
 
   [[nodiscard]] constexpr std::size_t ready_count() const noexcept {
     require_live();
-    return [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-      return (certs.template get<Is>().ready_count() + ... + 0uz);
-    }(std::make_index_sequence<lane_count>{});
+    return certs.apply([](const auto&... cs) { return (cs.ready_count() + ... + 0uz); });
   }
 
   constexpr std::size_t conduct() {
+    require_live();
     return step_once() ? 1uz : 0uz;
   }
 
@@ -571,12 +543,10 @@ public:
   }
 };
 
-export template <std::size_t... Quotas, typename... Certs>
-  requires(sizeof...(Quotas) == sizeof...(Certs)) &&
-          (valid_quotas<Quotas...>()) &&
-          SamePhysicalRWHead<Certs...>
+export template <cooldown_arbiter::valid_arbiter Arbiter, typename... Certs>
+  requires(Arbiter::size == sizeof...(Certs)) && SamePhysicalRWHead<Certs...>
 [[nodiscard]] constexpr auto make_rw_head(Certs... certs) noexcept {
-  return RWHead<std::index_sequence<Quotas...>, Certs...>(std::move(certs)...);
+  return RWHead<Arbiter, Certs...>(std::move(certs)...);
 }
 
 } // namespace waveduct

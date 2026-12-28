@@ -46,4 +46,22 @@ constexpr decltype(auto) eval(Graph g, CallArgs&&... args) {
   return eval_impl<InDuct>(CoupledDuct<Graph, InDuct>{}, g, std::forward<CallArgs>(args)...);
 }
 
+export template <typename... Ts>
+inline constexpr bool is_evaluable = false;
+
+export template <ValidDomain D, typename... CallArgs, typename Graph>
+inline constexpr bool is_evaluable<std::type_identity<D(CallArgs...)>, Graph> =
+    requires(Graph&& g, CallArgs&&... args) {
+      eval<std::type_identity<D(CallArgs...)>>(std::forward<Graph>(g), std::forward<CallArgs>(args)...);
+    };
+
+export template <ValidDomain D, typename Graph, typename... CallArgs>
+inline constexpr bool is_evaluable<D, Graph, CallArgs...> =
+    requires(Graph&& g, CallArgs&&... args) {
+      eval<D>(std::forward<Graph>(g), std::forward<CallArgs>(args)...);
+    };
+
+export template <typename... Ts>
+concept Evaluable = is_evaluable<Ts...>;
+
 } // namespace waveduct

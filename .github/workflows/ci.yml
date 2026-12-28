@@ -16,6 +16,37 @@ env:
   NINJA_VERSION: "1.13.2"
 
 jobs:
+  ubuntu-gcc14-cxx23-headers:
+    name: Ubuntu GCC 14 (C++23 Headers)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify GCC 14 version
+        run: g++-14 --version
+
+      - name: Freestanding-flags strict compile & run (-std=c++23 -fno-exceptions -fno-rtti -Werror)
+        run: |
+          g++-14 -std=c++23 -O2 -fno-exceptions -fno-rtti \
+            -Wall -Wextra -Wpedantic -Wconversion -Wdouble-promotion -Wsign-conversion \
+            -Wshadow -Wold-style-cast -Wnon-virtual-dtor -Woverloaded-virtual \
+            -Wzero-as-null-pointer-constant -Wextra-semi -Wsuggest-override -Werror \
+            -Iinclude tests/headers_self_test.cpp -o headers_self_test_freestanding
+          ./headers_self_test_freestanding
+
+      - name: CMake header-only build & CTest (ASan + UBSan)
+        env:
+          CXX: g++-14
+        run: |
+          cmake -B build-gcc14 -G Ninja \
+            -DWAVEDUCT_BUILD_MODULES=OFF \
+            -DWAVEDUCT_ENABLE_SANITIZERS=ON \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build-gcc14
+          ctest --test-dir build-gcc14 --output-on-failure
+
   windows-llvm-mingw:
     name: Windows (${{ matrix.preset }})
     runs-on: windows-latest

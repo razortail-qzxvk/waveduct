@@ -22,6 +22,8 @@ using TelemetryLane = MainLoop::lane<1>;
 using Isr50k = waveduct::Domain<{.core = 0, .thread = 1}>;
 using DspCore1 = waveduct::Domain<{.core = 1, .notify = &wake_dsp_core}>;
 
+using ControlEvent = std::variant<int, unsigned>;
+
 } // namespace
 
 int main() {
@@ -30,18 +32,13 @@ int main() {
   int actuator_acc = 0;
   int latest_telemetry = 0;
 
-  // Heterogeneous multi-domain SESE circuit board:
-  // - `ShiftRegister` edges preserve lossless Kahn backpressure along the control loop.
-  // - `TripleBuffer` edge samples the latest snapshot for `TelemetryLane` without backpressure.
-  auto board = make_board<std::type_identity<Isr50k(int)>>(
-      then([](int raw) { return raw + 1; }) |
-      to<DspCore1, 2>() |
-      then([](int x) { return x * 2; }) |
-      to<MainLoop>() |
+  // Board 1: Lossless Kahn control loop across Isr50k <-> MainLoop <-> DspCore1
+  // with chained `match(arm0, arm1)` and orthogonal `EntryCert` + `RWHeadCert`s.
+  auto ctrl_board = make_board<std::type_identity<Isr50k(ControlEvent)>>(
+      to<MainLoop, 2>() |
+      match(then([](int raw) { return raw * 2; }),
+            then([](unsigned u) { return static_cast<int>(u) + 1; })) |
       when(to<DspCore1>() | then([](int y) { return y + 4; }) | to<MainLoop>(),
-           to<TelemetryLane, TripleBuffer>() |
-               then([&](int y) { latest_telemetry = y; }) |
-               to<MainLoop>(),
            then([](int y) { return y + 1; })) |
       route([](int a, int b) { return (a > b) ? 0 : 1; },
             then([](int a, int b) { return a + b; }),
@@ -49,16 +46,24 @@ int main() {
       to<Isr50k>() |
       then([&](int cmd) { actuator_acc += cmd; }));
 
-  using BoardT = decltype(board);
-  std::println("[board] domains={} cuts={} root={}B register_payload={}B register_total={}B",
-               BoardT::domain_count,
-               BoardT::to_node_count,
-               BoardT::root_bytes,
-               BoardT::register_payload_bytes,
-               BoardT::register_total_bytes);
+  // Board 2: Entry-level `TripleBuffer` sampling board breaking upstream backpressure
+  // so high-rate ISR bursts never stall on slow telemetry consumers.
+  auto telem_board = make_board<std::type_identity<Isr50k(int)>>(
+      to<TelemetryLane, TripleBuffer>() |
+      then([&](int snap) { latest_telemetry = snap; }));
 
-  auto [isr_cert, main_cert, telem_cert, dsp_cert] =
-      board.bind_certs<Isr50k, MainLoop, TelemetryLane, DspCore1>();
+  using CtrlBoardT = decltype(ctrl_board);
+  std::println("[ctrl_board] sizeof={}B (root={}B) domains={} rw_heads={} cuts={} reg_total={}B",
+               sizeof(CtrlBoardT),
+               CtrlBoardT::root_bytes,
+               CtrlBoardT::domain_count,
+               CtrlBoardT::rw_head_domain_count,
+               CtrlBoardT::to_node_count,
+               CtrlBoardT::register_total_bytes);
+
+  auto [ctrl_entry, isr_cert, main_cert, dsp_cert] =
+      ctrl_board.bind_certs<Isr50k, MainLoop, DspCore1>();
+  auto [telem_entry, telem_cert] = telem_board.bind_certs<TelemetryLane>();
 
   std::atomic<bool> stop_dsp{false};
   std::jthread dsp_worker([cert = std::move(dsp_cert), &stop_dsp]() {
@@ -70,22 +75,28 @@ int main() {
     }
   });
 
-  // 2-slot entry `ShiftRegister` absorbs a two-wave ISR burst (1 -> 13, 5 -> 29; sum = 42).
-  isr_cert.admit(1);
-  isr_cert.admit(5);
+  // 2-slot entry `ShiftRegister` absorbs a two-wave ISR burst without stalling:
+  // - ControlEvent{2}   -> y = 4  -> (4 + 4)  + (4 + 1)  = 13
+  // - ControlEvent{11u} -> y = 12 -> (12 + 4) + (12 + 1) = 29  (13 + 29 = 42)
+  ctrl_entry.admit(ControlEvent{2});
+  ctrl_entry.admit(ControlEvent{11u});
+
+  for (int i = 1; i <= 21; ++i) {
+    telem_entry.admit(i * 2); // Wait-free overwrite; latest snapshot = 42
+  }
 
   std::size_t completed = 0;
   while (completed < 2) {
     main_cert.conduct();
-    telem_cert.conduct();
     completed += isr_cert.conduct();
     std::this_thread::yield();
   }
+  telem_cert.conduct();
 
   stop_dsp.store(true, std::memory_order_release);
   wake_dsp_core();
   dsp_worker.join();
 
   std::println("[result] actuator_acc={} latest_telemetry={}", actuator_acc, latest_telemetry);
-  return (actuator_acc == 42 && latest_telemetry == 12) ? 0 : 1;
+  return (actuator_acc == 42 && latest_telemetry == 42) ? 0 : 1;
 }

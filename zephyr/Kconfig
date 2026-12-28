@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+config WAVEDUCT
+	bool "waveduct static SESE dataflow boards and hardware registers"
+	depends on CPP
+	depends on STD_CPP_VERSION >= 202302
+	select REQUIRES_FULL_LIBCPP
+	help
+	  Enable header-only C++23 domain-typed SESE dataflow boards (waveduct::Board,
+	  EntryCert, RWHeadCert, RWHead), Zephyr RTOS host adapters (waveduct/zephyr_host.hpp),
+	  and standalone ShiftRegister / TripleBuffer / CooldownArbiter primitives.

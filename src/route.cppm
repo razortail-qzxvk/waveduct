@@ -40,9 +40,18 @@ struct ProductBox<std::index_sequence<Is...>, Ts...> : IndexedBox<Is, Ts>... {
   constexpr const T& get(this const IndexedBox<I, T>& self) noexcept {
     return self.value;
   }
+  template <typename Self, typename Fn>
+  constexpr decltype(auto) apply(this Self&& self, Fn&& fn) {
+    return std::forward<Fn>(fn)(std::forward<Self>(self).template get<Is>()...);
+  }
 };
 template <>
-struct ProductBox<std::index_sequence<>> {};
+struct ProductBox<std::index_sequence<>> {
+  template <typename Fn>
+  constexpr decltype(auto) apply(Fn&& fn) const {
+    return std::forward<Fn>(fn)();
+  }
+};
 template <typename... Ts>
 using ProductType = ProductBox<std::index_sequence_for<Ts...>, Ts...>;
 
@@ -190,24 +199,39 @@ constexpr void push(MergePort<Frame>& port, Args&&... args) {
 }
 
 template <typename T>
-constexpr bool is_variant_v = false;
+inline constexpr bool is_variant_v = false;
 template <typename... Vs>
-constexpr bool is_variant_v<std::variant<Vs...>> = true;
+inline constexpr bool is_variant_v<std::variant<Vs...>> = true;
 
-// `std::variant` pattern-matching sugar lowered directly onto `then(selector) | route(...)`.
-export template <typename Selector, typename... Subs>
+template <typename T>
+concept ValidNode = requires(T node) { chain(node, Unbound{}); };
+
+// `std::variant` pattern-matching routing:
+// - `match(subs...)` directly consumes an upstream single-argument `std::variant` duct
+//   with zero intermediate `ThenFrame`.
+// - `match(selector, subs...)` prepends `then(selector)` when a selector callable is given.
+export template <ValidNode... Subs>
   requires(sizeof...(Subs) >= 1)
-constexpr auto match(Selector selector, Subs... subs) {
+constexpr auto match(Subs... subs) {
   constexpr std::size_t branch_count = sizeof...(Subs);
 
-  auto selector_twice = []<typename Var>(const Var& v)
+  auto index_selector = []<typename Var>(const Var& v)
     requires is_variant_v<Var> && (std::variant_size_v<Var> == branch_count)
   { return v.index(); };
 
-  auto unpack = []<std::size_t I>(auto sub) { return then([](auto&& v) { return std::move(*std::get_if<I>(&v)); }) | sub; };
+  auto unpack = []<std::size_t I>(auto sub) {
+    return then([](auto&& v) { return std::move(*std::get_if<I>(&v)); }) | sub;
+  };
 
-  auto route_para_pack = [&]<std::size_t... Is>(std::index_sequence<Is...>) { return route(selector_twice, unpack.template operator()<Is>(subs)...); };
-  return then(selector) | route_para_pack(std::make_index_sequence<branch_count>{});
+  return [&]<std::size_t... Is>(std::index_sequence<Is...>) {
+    return route(index_selector, unpack.template operator()<Is>(subs)...);
+  }(std::make_index_sequence<branch_count>{});
+}
+
+export template <typename Selector, ValidNode... Subs>
+  requires(!ValidNode<Selector>) && (sizeof...(Subs) >= 1)
+constexpr auto match(Selector selector, Subs... subs) {
+  return then(selector) | match(subs...);
 }
 
 } // namespace waveduct

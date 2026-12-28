@@ -4,6 +4,32 @@ All notable changes to `waveduct` will be documented in this file.
 
 The project adheres to Semantic Versioning. Prior to `1.0.0`, minor version increments (`0.x.0`) may introduce breaking API changes to preserve architectural purity.
 
+## [0.3.0] - 2026-12-28
+
+Dual-track C++26 Modules + GCC 14.3+ C++23 Header-Only / Native Zephyr RTOS Module release, accompanied by orthogonal `EntryCert` / `RWHeadCert` capability decoupling, zero-overhead `constinit`-ready `Board` storage, and the standalone `CooldownArbiter` substrate.
+
+### Added
+
+- **GCC 14.3+ C++23 Header-Only Distribution & Native Zephyr RTOS Module (`include/waveduct/`, `zephyr/`)**:
+  - Full 1-to-1 C++23 header-only mirror (`<waveduct/waveduct.hpp>`, `<waveduct/shift_register.hpp>`, `<waveduct/triple_buffer.hpp>`, `<waveduct/cooldown_arbiter.hpp>`) validated under `-std=c++23 -fno-exceptions -fno-rtti -Werror` on GCC 14.3+ (including 32-bit `arm-zephyr-eabi-g++`, 64-bit `riscv64-zephyr-elf-g++`, and `x86_64`) and Clang 23+.
+  - Native Zephyr RTOS module integration (`zephyr/module.yml`, `zephyr/Kconfig` `CONFIG_WAVEDUCT` & `CONFIG_WAVEDUCT_DEFAULT_TRAP_HOOK`, `zephyr/CMakeLists.txt`).
+  - Opt-in Zephyr RTOS lower-half host adapter (`<waveduct/zephyr_host.hpp>`, `namespace waveduct::zephyr`): `HostedBoard`, interrupt-safe `SpinSharedEntry` (`k_spinlock`), `MutexSharedEntry` (`k_mutex`), ISR-safe `SemDoorbell` (`k_sem`), SMP-pinnable `StaticWorker`, and zero-allocation type-erased handles (`EntryHandle`, `ConductHandle`).
+  - CMake `waveduct::headers` interface target (`WAVEDUCT_BUILD_MODULES=OFF` supported on CMake 3.20+), standalone C++23 header proof suite (`tests/headers_self_test.cpp`), and Ubuntu `g++-14` C++23 GitHub Actions CI job.
+- **Standalone Cooldown Arbiter Substrate (`cooldown_arbiter`)**:
+  - Independently usable C++26 module (`import cooldown_arbiter;`) and C++23 header (`<waveduct/cooldown_arbiter.hpp>`) providing `Strides<S...>` and overflow-checked LCM `Quotas<Q...>` shells with bounded relative cooldown reduction, idle zero-capping, and slow-lane tie-breaking.
+- **Node & Evaluation Ergonomics (`waveduct:route`, `waveduct:eval`, `waveduct:to`)**:
+  - Chained `match(subs...)` overload directly consuming an upstream single-argument `std::variant` without an intermediate selector projection closure or extra `ThenFrame`.
+  - Public `Evaluable<Domain, Graph, Args...>` introspection concept (`waveduct:eval`).
+  - Compile-time suppression of `DomainDesc::notify` doorbell callbacks across `single_thread` register transitions (`to` across same-thread lanes and `yield()`), preventing spurious self-wakeup notifications.
+
+### Changed
+
+- **Orthogonal Capability Decoupling & Zero-Overhead `Board` (`waveduct:super`, Breaking)**:
+  - Split unified `RWHeadCert` into orthogonal move-only `EntryCert<InDuct, Root>` (pulse admission: `can_admit` / `try_admit` / `admit`) and `RWHeadCert<Root, D>` (cut discharge: `has_ready` / `ready_count` / `conduct` / `conduct_until_quiescent`), both anchored directly to `Root*` so round-trip and self-yielding boards compose freely inside `RWHead`.
+  - Remove `bool certs_bound` from `Board` (`sizeof(Board) == Board::root_bytes`), enabling zero-overhead `constinit` static board residency alongside `constexpr` `board.issue_entry()` and `board.issue_rw_head<D>()`.
+  - `board.bind_certs<Ds...>()` now verifies a bijection against `Board::RWHeadDomains` (domains owning at least one inbound `ToFrame`) and returns `std::tuple<EntryCert<...>, RWHeadCert<Root, Ds>...>`.
+  - `make_rw_head` now accepts an explicit arbiter shell type (`make_rw_head<Quotas<Q...>>(certs...)` or `make_rw_head<Strides<S...>>(certs...)`) instead of raw integer packs.
+
 ## [0.2.0] - 2026-12-24
 
 Major pre-`1.0` architectural upgrade from the `v0.1` single-core `frontier` stepper to the three-dimensional (Node / Thread / Super) domain-typed `Board` kernel. The finalized `v0.1` series (`0.1.2`) remains available on the `v0.1` branch.

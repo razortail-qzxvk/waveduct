@@ -214,8 +214,10 @@ constexpr auto materialize(ToNode<Target, Spec, Pred> curr, MakeSucc make_succ, 
 
 export template <ValidDuct InDuct, ValidDomain DestDomain, ValidToSpec Spec, typename Succ, typename... Args>
 constexpr void push(ToFrame<InDuct, DestDomain, Spec, Succ>& frame, Args&&... args) {
+  using Frame = ToFrame<InDuct, DestDomain, Spec, Succ>;
   frame.push_slot(std::forward<Args>(args)...);
-  if constexpr (Spec::notify_dest_on_push) {
+  // Suppress redundant external OS doorbell notifications across intra-thread lane transitions.
+  if constexpr (Spec::notify_dest_on_push && !std::same_as<typename Frame::Policy, shift_register::single_thread>) {
     if !consteval {
       if constexpr (DestDomain::desc.notify != nullptr) {
         DestDomain::desc.notify();
@@ -228,7 +230,7 @@ template <ValidDuct InDuct, ValidDomain DestDomain, ValidToSpec Spec, typename S
 constexpr void push_to_downstream(ToFrame<InDuct, DestDomain, Spec, Succ>& frame) {
   using Frame = ToFrame<InDuct, DestDomain, Spec, Succ>;
   auto taken = frame.pop_slot();
-  if constexpr (Spec::notify_source_on_pop) {
+  if constexpr (Spec::notify_source_on_pop && !std::same_as<typename Frame::Policy, shift_register::single_thread>) {
     if !consteval {
       if constexpr (Frame::SrcDomain::desc.notify != nullptr) {
         Frame::SrcDomain::desc.notify();
