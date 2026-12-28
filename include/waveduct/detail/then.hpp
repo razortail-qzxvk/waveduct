@@ -162,6 +162,7 @@ using detail::CanCouple;
 using detail::chain;
 using detail::couple_duct;
 using detail::CoupledDuct;
+using detail::EndSink;
 using detail::has_cut;
 using detail::materialize;
 using detail::operator|;

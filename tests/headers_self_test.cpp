@@ -402,6 +402,51 @@ consteval bool test_consteval_multithread_chaos_verification() {
     c_entry.admit(10);
     if (!chaos_drive_until_quiescent(board, s) || result != 42) return false;
   }
+
+  struct SensorFrame {
+    int seq;
+    int checksum;
+  };
+  for (std::uint64_t seed_val = 0; seed_val < 16; ++seed_val) {
+    SplitMix64 rng{seed_val};
+    int last_seq = 0;
+    bool torn = false;
+
+    auto frame_board = make_board<std::type_identity<Isr50k(SensorFrame)>>(
+        to<DspCore1, TripleBuffer>() |
+        then([](SensorFrame f) { return SensorFrame{f.seq, f.checksum + 1}; }) |
+        to<MainLoop, TripleBuffer>() |
+        then([&](SensorFrame f) {
+          if (f.checksum != f.seq * 10 + 1 || f.seq <= last_seq) torn = true;
+          last_seq = f.seq;
+        }));
+
+    auto [f_isr, f_dsp, f_main] = frame_board.bind_certs<DspCore1, MainLoop>();
+    for (int step = 1; step <= 21; ++step) {
+      f_isr.admit(SensorFrame{step * 2, step * 20});
+      if ((rng.next() & 1ULL) != 0ULL) f_dsp.conduct();
+      if ((rng.next() & 1ULL) != 0ULL) f_main.conduct();
+    }
+    if (!chaos_drive_until_quiescent(frame_board, seed_val) || torn || last_seq != 42) return false;
+  }
+
+  using SlowLane = MainLoop::lane<2>;
+  for (std::uint64_t seed_val = 0; seed_val < 16; ++seed_val) {
+    int chaos_res = 0;
+    auto hybrid_board = make_board<std::type_identity<Isr50k(int)>>(
+        to<MainLoop, 2>() |
+        yield() |
+        when(to<DspCore1, 2>() | then([](int x) { return x * 3; }) | yield() | then([](int x) { return x + 1; }) | to<MainLoop, 2>(),
+             to<SlowLane, 2>() | yield() | then([](int x) { return x + 5; }) | to<MainLoop, 2>()) |
+        then([](int a, int b) { return a + b; }) |
+        yield() |
+        to<Isr50k, 2>() |
+        then([&](int v) { chaos_res = v; }));
+
+    [[maybe_unused]] auto [h_entry, h_isr, h_main, h_dsp, h_slow] = hybrid_board.bind_certs<Isr50k, MainLoop, DspCore1, SlowLane>();
+    h_entry.admit(9);
+    if (!chaos_drive_until_quiescent(hybrid_board, seed_val) || chaos_res != 42) return false;
+  }
   return true;
 }
 
@@ -461,6 +506,186 @@ constexpr bool test_triple_buffer_and_rw_head_and_yield() {
   if (rw_head.conduct_until_quiescent() != 12) return false;
   constexpr std::array<int, 12> expected_trace{21, 10, 10, 22, 10, 10, 23, 10, 10, 21, 22, 23};
   return micro_trace == expected_trace && micro_acc == 42;
+}
+
+constexpr bool test_same_thread_quota_and_decoupled_roundtrip() {
+  using FastLane = MainLoop::lane<1>;
+  using SlowLane = MainLoop::lane<2>;
+  using Evt = std::variant<int, unsigned>;
+
+  int dummy_out = 0;
+  auto gate_board = make_board<std::type_identity<MainLoop(int)>>(
+      when(to<FastLane>() | then([](int x) { return x; }) | to<MainLoop>(),
+           to<SlowLane>() | then([](int x) { return x; }) | to<MainLoop>(),
+           to<Isr50k>() | then([](int x) { return x; }) | to<DspCore1>() | then([](int x) { return x; }) | to<MainLoop>()) |
+      then([&](int a, int b, int c) { dummy_out = a + b + c; }));
+
+  auto [g_entry, g_main, g_fast, g_slow, g_isr, g_dsp] = gate_board.bind_certs<MainLoop, FastLane, SlowLane, Isr50k, DspCore1>();
+  static_assert(!CanMakeRWHead<Quotas<4, 1>, decltype(g_entry), decltype(g_fast)>);
+  static_assert(CanMakeRWHead<Quotas<4, 1>, decltype(g_main), decltype(g_fast)>);
+  static_assert(!CanMakeRWHead<Quotas<4, 1>, decltype(g_fast), decltype(g_isr)>);
+  static_assert(!CanMakeRWHead<Strides<1, 4>, decltype(g_fast), decltype(g_dsp)>);
+  static_assert(CanMakeRWHead<Quotas<4, 1>, decltype(g_fast), decltype(g_slow)>);
+
+  auto run_pipeline = []<typename Arbiter>() {
+    std::array<int, 4> pipe_out{};
+    std::size_t pipe_pos = 0;
+
+    auto kahn_board = make_board<std::type_identity<Isr50k(int)>>(
+        to<FastLane, 4>() |
+        then([](int x) { return x * 2; }) |
+        to<SlowLane, 1>() |
+        then([&](int y) { pipe_out[pipe_pos++] = y + 1; }));
+
+    auto [isr_c, fast_c, slow_c] = kahn_board.template bind_certs<FastLane, SlowLane>();
+    auto head = make_rw_head<Arbiter>(std::move(fast_c), std::move(slow_c));
+
+    isr_c.admit(1);
+    isr_c.admit(3);
+    isr_c.admit(6);
+    isr_c.admit(9);
+
+    const std::size_t steps = head.conduct_until_quiescent();
+    return std::tuple{steps, pipe_pos, pipe_out};
+  };
+
+  auto [steps_q10_1, n1, out_q10_1] = run_pipeline.template operator()<Quotas<10, 1>>();
+  auto [steps_s10_1, n2, out_s10_1] = run_pipeline.template operator()<Strides<10, 1>>();
+  if (steps_q10_1 != 8 || steps_s10_1 != 8 || n1 != 4 || n2 != 4 || out_q10_1 != out_s10_1) return false;
+
+  int raw_out = 0;
+  using RawInDuct = std::type_identity<Isr50k(int)>;
+  auto raw_root = materialize(to<FastLane, 2>() | then([&](int x) { raw_out += x * 2; }), EndSink{}, RawInDuct{});
+  using RawRoot = decltype(raw_root);
+
+  EntryCert<RawInDuct, RawRoot> raw_entry{std::addressof(raw_root)};
+  RWHeadCert<RawRoot, FastLane> raw_head{std::addressof(raw_root)};
+  raw_entry.admit(3);
+  if (raw_head.conduct() != 1 || raw_out != 6) return false;
+
+  int total = raw_out;
+  auto evt_board = make_board<std::type_identity<Isr50k(Evt)>>(
+      to<FastLane, 4>() |
+      match(then([&](int x) { total += x * 3; }),
+            then([&](unsigned u) { total += static_cast<int>(u) + 1; })));
+  auto roundtrip_board = make_board<std::type_identity<SlowLane(int)>>(
+      to<DspCore1, 2>() | then([](int x) { return x * 2; }) | to<SlowLane, 2>() | then([&](int y) { total += y; }));
+
+  auto [evt_entry, fast_head] = evt_board.bind_certs<FastLane>();
+  auto [rt_entry, slow_head, dsp_head] = roundtrip_board.bind_certs<SlowLane, DspCore1>();
+  auto coop_head = make_rw_head<Quotas<2, 1>>(std::move(fast_head), std::move(slow_head));
+
+  evt_entry.admit(Evt{5});
+  evt_entry.admit(Evt{4u});
+  rt_entry.admit(8);
+
+  if (dsp_head.conduct() != 1 || coop_head.conduct_until_quiescent() != 3) return false;
+  return total == 42;
+}
+
+constexpr bool test_same_core_dual_track_and_epoch_cancellation() {
+  using Worker = Domain<{.core = 0, .thread = 0}>;
+  using UrgentCmdIsr = Domain<{.core = 0, .thread = 1}>;
+  using SensorThread = Domain<{.core = 0, .thread = 2}>;
+
+  using CmdLane = Worker::lane<1>;
+  using TelemLane = Worker::lane<2>;
+  using PacedRenderLane = Worker::lane<3>;
+  using PacedAuditLane = Worker::lane<4>;
+
+  struct EpochStop {};
+  struct UrgentGain {
+    int delta;
+  };
+  using CmdMsg = std::variant<EpochStop, UrgentGain>;
+
+  std::uint32_t active_epoch = 1u;
+  int latest_sensor = 0;
+  int committed_score = 0;
+  int aborted_slices = 0;
+
+  auto cmd_board = make_board<std::type_identity<UrgentCmdIsr(CmdMsg)>>(
+      to<CmdLane, 4>() |
+      match(then([&](EpochStop) { ++active_epoch; }),
+            then([&](UrgentGain g) { committed_score += g.delta; })));
+
+  auto telem_board = make_board<std::type_identity<SensorThread(int)>>(
+      to<TelemLane, TripleBuffer>() |
+      then([&](int snap) { latest_sensor = snap; }));
+
+  struct RenderSlice {
+    std::uint32_t epoch;
+    int snapshot;
+  };
+
+  auto render_board = make_board<std::type_identity<Worker()>>(
+      to<PacedRenderLane, 1>() |
+      then([&]() {
+        committed_score += 2;
+        return RenderSlice{active_epoch, latest_sensor};
+      }) |
+      yield() |
+      route([&](const RenderSlice& s) { return (s.epoch == active_epoch) ? 0 : 1; },
+            then([&](RenderSlice s) {
+              committed_score += s.snapshot;
+              return s;
+            }) |
+                yield() |
+                route([&](const RenderSlice& s) { return (s.epoch == active_epoch) ? 0 : 1; },
+                      then([&](RenderSlice s) { committed_score += s.snapshot; }),
+                      then([&](RenderSlice) { ++aborted_slices; })),
+            then([&](RenderSlice) { ++aborted_slices; })));
+
+  auto audit_board = make_board<std::type_identity<Worker()>>(
+      to<PacedAuditLane, 1>() |
+      then([&]() {
+        const int bonus = eval<Worker>(
+            when(then([](const int& v) { return (v >= 10) ? 4 : 0; }),
+                 then([](const int& v) { return (v % 2 == 0) ? 2 : 0; })) |
+                then([](int a, int b) { return a + b; }),
+            latest_sensor);
+        committed_score += bonus;
+      }));
+
+  static_assert(decltype(cmd_board)::register_total_bytes < 64);
+  static_assert(decltype(telem_board)::register_total_bytes == 16);
+  static_assert(decltype(render_board)::to_node_count == 3);
+  static_assert(decltype(audit_board)::to_node_count == 1 && decltype(audit_board)::register_total_bytes <= 2);
+
+  auto [cmd_entry, cmd_head] = cmd_board.bind_certs<CmdLane>();
+  auto [telem_entry, telem_head] = telem_board.bind_certs<TelemLane>();
+  auto [render_entry, render_head] = render_board.bind_certs<PacedRenderLane>();
+  auto [audit_entry, audit_head] = audit_board.bind_certs<PacedAuditLane>();
+
+  auto async_rw_head = make_rw_head<Quotas<4, 1>>(std::move(cmd_head), std::move(telem_head));
+  auto paced_rw_head = make_rw_head<Quotas<3, 1>>(std::move(render_head), std::move(audit_head));
+
+  for (int i = 1; i <= 5; ++i) telem_entry.admit(i * 2);
+  if (async_rw_head.conduct(4) != 1 || latest_sensor != 10) return false;
+
+  (void)render_entry.try_admit();
+  (void)audit_entry.try_admit();
+  if (paced_rw_head.conduct(1) != 1 || committed_score != 6) return false;
+  if (paced_rw_head.conduct(1) != 1 || committed_score != 8) return false;
+  if (paced_rw_head.conduct(1) != 1 || committed_score != 18) return false;
+
+  cmd_entry.admit(CmdMsg{EpochStop{}});
+  cmd_entry.admit(CmdMsg{UrgentGain{2}});
+  if (async_rw_head.conduct(4) != 2 || active_epoch != 2u || committed_score != 20) return false;
+
+  if (paced_rw_head.conduct(1) != 1 || aborted_slices != 1 || committed_score != 20) return false;
+
+  telem_entry.admit(7);
+  cmd_entry.admit(CmdMsg{UrgentGain{6}});
+  if (async_rw_head.conduct(4) != 2 || latest_sensor != 7 || committed_score != 26) return false;
+
+  (void)render_entry.try_admit();
+  (void)audit_entry.try_admit();
+  for (int tick = 0; tick < 4; ++tick) {
+    if (paced_rw_head.conduct(1) != 1) return false;
+  }
+
+  return committed_score == 42 && aborted_slices == 1 && !paced_rw_head.has_ready() && !async_rw_head.has_ready();
 }
 
 using StaticFastLane = MainLoop::lane<1>;
@@ -524,6 +749,8 @@ static_assert(test_queue_elasticity_and_sese_single_wave_fifo());
 static_assert(test_rw_head_certs_budget_and_tail_reentry());
 static_assert(test_consteval_multithread_chaos_verification());
 static_assert(test_triple_buffer_and_rw_head_and_yield());
+static_assert(test_same_thread_quota_and_decoupled_roundtrip());
+static_assert(test_same_core_dual_track_and_epoch_cancellation());
 
 } // namespace
 
@@ -536,6 +763,8 @@ int main() {
       test_queue_elasticity_and_sese_single_wave_fifo() &&
       test_rw_head_certs_budget_and_tail_reentry() &&
       test_triple_buffer_and_rw_head_and_yield() &&
+      test_same_thread_quota_and_decoupled_roundtrip() &&
+      test_same_core_dual_track_and_epoch_cancellation() &&
       test_runtime_constinit_and_single_thread_doorbell_suppression();
   return ok ? 0 : 1;
 }

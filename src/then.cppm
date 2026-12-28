@@ -127,7 +127,7 @@ struct ThenFrame {
   [[no_unique_address]] Fn fn;
   [[no_unique_address]] Succ downstream;
 };
-struct EndSink {
+export struct EndSink {
   constexpr EndSink operator()() const noexcept { return {}; }
 };
 export template <typename Fn, typename MakeSucc, ValidDuct InDuct>

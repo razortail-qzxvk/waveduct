@@ -617,6 +617,36 @@ constexpr bool test_triple_buffer_to_strategy_and_backpressure_breaker() {
   return sampled_acc == 42;
 }
 
+consteval bool test_triple_buffer_snapshot_consteval_chaos() {
+  struct SensorFrame {
+    int seq;
+    int checksum;
+  };
+  for (std::uint64_t seed = 0; seed < 16; ++seed) {
+    SplitMix64 rng{seed};
+    int last_seq = 0;
+    bool torn = false;
+
+    auto frame_board = make_board<std::type_identity<Isr50k(SensorFrame)>>(
+        to<DspCore1, TripleBuffer>() |
+        then([](SensorFrame f) { return SensorFrame{f.seq, f.checksum + 1}; }) |
+        to<MainLoop, TripleBuffer>() |
+        then([&](SensorFrame f) {
+          if (f.checksum != f.seq * 10 + 1 || f.seq <= last_seq) torn = true;
+          last_seq = f.seq;
+        }));
+
+    auto [f_isr, f_dsp, f_main] = frame_board.bind_certs<DspCore1, MainLoop>();
+    for (int step = 1; step <= 21; ++step) {
+      f_isr.admit(SensorFrame{step * 2, step * 20});
+      if ((rng.next() & 1ULL) != 0ULL) f_dsp.conduct();
+      if ((rng.next() & 1ULL) != 0ULL) f_main.conduct();
+    }
+    if (!chaos_drive_until_quiescent(frame_board, seed) || torn || last_seq != 42) return false;
+  }
+  return true;
+}
+
 // 7. Same-thread `RWHead` collaboration under `Quotas` and `Strides` (including round-trip boards)
 constexpr bool test_same_thread_rw_head_quota_collaboration() {
   using FastLane = MainLoop::lane<1>;
@@ -871,7 +901,17 @@ constexpr bool test_decoupled_certs_roundtrip_and_chained_match() {
   using SlowLane = MainLoop::lane<2>;
   using Evt = std::variant<int, unsigned>;
 
-  int total = 6;
+  int raw_out = 0;
+  using RawInDuct = std::type_identity<Isr50k(int)>;
+  auto raw_root = materialize(to<FastLane, 2>() | then([&](int x) { raw_out += x * 2; }), EndSink{}, RawInDuct{});
+  using RawRoot = decltype(raw_root);
+
+  EntryCert<RawInDuct, RawRoot> raw_entry{std::addressof(raw_root)};
+  RWHeadCert<RawRoot, FastLane> raw_head{std::addressof(raw_root)};
+  raw_entry.admit(3);
+  if (raw_head.conduct() != 1 || raw_out != 6) return false;
+
+  int total = raw_out;
 
   auto evt_board = make_board<std::type_identity<Isr50k(Evt)>>(
       to<FastLane, 4>() |
@@ -895,6 +935,113 @@ constexpr bool test_decoupled_certs_roundtrip_and_chained_match() {
   if (dsp_head.conduct() != 1) return false;
   if (coop_head.conduct_until_quiescent() != 3) return false;
   return total == 42;
+}
+
+// 9b. Same-core (`same_core`) + non-evaporating self-fed lanes (`Worker -> Worker::lane<K>`, `single_thread`)
+//     dual-track `RWHead` pacing (`conduct(budget)` + `conduct(1)`) and forward `epoch` O(1) cancellation
+constexpr bool test_same_core_dual_track_and_epoch_cancellation() {
+  using Worker = Domain<{.core = 0, .thread = 0}>;
+  using UrgentCmdIsr = Domain<{.core = 0, .thread = 1}>;
+  using SensorThread = Domain<{.core = 0, .thread = 2}>;
+
+  using CmdLane = Worker::lane<1>;
+  using TelemLane = Worker::lane<2>;
+  using PacedRenderLane = Worker::lane<3>;
+  using PacedAuditLane = Worker::lane<4>;
+
+  struct EpochStop {};
+  struct UrgentGain {
+    int delta;
+  };
+  using CmdMsg = std::variant<EpochStop, UrgentGain>;
+
+  std::uint32_t active_epoch = 1u;
+  int latest_sensor = 0;
+  int committed_score = 0;
+  int aborted_slices = 0;
+
+  auto cmd_board = make_board<std::type_identity<UrgentCmdIsr(CmdMsg)>>(
+      to<CmdLane, 4>() |
+      match(then([&](EpochStop) { ++active_epoch; }),
+            then([&](UrgentGain g) { committed_score += g.delta; })));
+
+  auto telem_board = make_board<std::type_identity<SensorThread(int)>>(
+      to<TelemLane, TripleBuffer>() |
+      then([&](int snap) { latest_sensor = snap; }));
+
+  struct RenderSlice {
+    std::uint32_t epoch;
+    int snapshot;
+  };
+
+  auto render_board = make_board<std::type_identity<Worker()>>(
+      to<PacedRenderLane, 1>() |
+      then([&]() {
+        committed_score += 2;
+        return RenderSlice{active_epoch, latest_sensor};
+      }) |
+      yield() |
+      route([&](const RenderSlice& s) { return (s.epoch == active_epoch) ? 0 : 1; },
+            then([&](RenderSlice s) {
+              committed_score += s.snapshot;
+              return s;
+            }) |
+                yield() |
+                route([&](const RenderSlice& s) { return (s.epoch == active_epoch) ? 0 : 1; },
+                      then([&](RenderSlice s) { committed_score += s.snapshot; }),
+                      then([&](RenderSlice) { ++aborted_slices; })),
+            then([&](RenderSlice) { ++aborted_slices; })));
+
+  auto audit_board = make_board<std::type_identity<Worker()>>(
+      to<PacedAuditLane, 1>() |
+      then([&]() {
+        const int bonus = eval<Worker>(
+            when(then([](const int& v) { return (v >= 10) ? 4 : 0; }),
+                 then([](const int& v) { return (v % 2 == 0) ? 2 : 0; })) |
+                then([](int a, int b) { return a + b; }),
+            latest_sensor);
+        committed_score += bonus;
+      }));
+
+  static_assert(decltype(cmd_board)::register_total_bytes < 64);
+  static_assert(decltype(telem_board)::register_total_bytes == 16);
+  static_assert(decltype(render_board)::to_node_count == 3);
+  static_assert(decltype(audit_board)::to_node_count == 1 && decltype(audit_board)::register_total_bytes <= 2);
+
+  auto [cmd_entry, cmd_head] = cmd_board.bind_certs<CmdLane>();
+  auto [telem_entry, telem_head] = telem_board.bind_certs<TelemLane>();
+  auto [render_entry, render_head] = render_board.bind_certs<PacedRenderLane>();
+  auto [audit_entry, audit_head] = audit_board.bind_certs<PacedAuditLane>();
+
+  auto async_rw_head = make_rw_head<Quotas<4, 1>>(std::move(cmd_head), std::move(telem_head));
+  auto paced_rw_head = make_rw_head<Quotas<3, 1>>(std::move(render_head), std::move(audit_head));
+
+  for (int i = 1; i <= 5; ++i) telem_entry.admit(i * 2);
+  if (async_rw_head.conduct(4) != 1 || latest_sensor != 10) return false;
+
+  (void)render_entry.try_admit();
+  (void)audit_entry.try_admit();
+  if (paced_rw_head.conduct(1) != 1 || committed_score != 6) return false;
+  if (paced_rw_head.conduct(1) != 1 || committed_score != 8) return false;
+  if (paced_rw_head.conduct(1) != 1 || committed_score != 18) return false;
+
+  cmd_entry.admit(CmdMsg{EpochStop{}});
+  cmd_entry.admit(CmdMsg{UrgentGain{2}});
+  if (async_rw_head.conduct(4) != 2 || active_epoch != 2u || committed_score != 20) return false;
+
+  if (paced_rw_head.conduct(1) != 1 || aborted_slices != 1 || committed_score != 20) return false;
+
+  telem_entry.admit(7);
+  cmd_entry.admit(CmdMsg{UrgentGain{6}});
+  if (async_rw_head.conduct(4) != 2 || latest_sensor != 7 || committed_score != 26) return false;
+
+  (void)render_entry.try_admit();
+  (void)audit_entry.try_admit();
+  for (int tick = 0; tick < 4; ++tick) {
+    if (paced_rw_head.conduct(1) != 1) return false;
+  }
+
+  return committed_score == 42 && aborted_slices == 1 && !paced_rw_head.has_ready() && !async_rw_head.has_ready();
 }
 
 // 10. Runtime cross-thread doorbell + `single_thread` zero-self-ring verification + `constinit` board execution
@@ -986,10 +1133,12 @@ static_assert(test_queue_elasticity_and_sese_single_wave_fifo());
 static_assert(test_rw_head_certs_budget_and_tail_reentry());
 static_assert(test_consteval_multithread_chaos_verification());
 static_assert(test_triple_buffer_to_strategy_and_backpressure_breaker());
+static_assert(test_triple_buffer_snapshot_consteval_chaos());
 static_assert(test_same_thread_rw_head_quota_collaboration());
 static_assert(test_yield_micro_stepping());
 static_assert(test_hybrid_cut_consteval_chaos());
 static_assert(test_decoupled_certs_roundtrip_and_chained_match());
+static_assert(test_same_core_dual_track_and_epoch_cancellation());
 
 } // namespace
 
@@ -1004,6 +1153,7 @@ int main() {
       test_same_thread_rw_head_quota_collaboration() &&
       test_yield_micro_stepping() &&
       test_decoupled_certs_roundtrip_and_chained_match() &&
+      test_same_core_dual_track_and_epoch_cancellation() &&
       test_runtime_multithread_and_constinit_boards();
 
   return ok ? 0 : 1;

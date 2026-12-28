@@ -4,6 +4,25 @@ All notable changes to `waveduct` will be documented in this file.
 
 The project adheres to Semantic Versioning. Prior to `1.0.0`, minor version increments (`0.x.0`) may introduce breaking API changes to preserve architectural purity.
 
+## [0.3.1] - 2026-12-28
+
+### Added
+
+- **Zephyr RTOS Host Adapter Enhancements (`<waveduct/zephyr_host.hpp>`, `namespace waveduct::zephyr`)**:
+  - `StaticEntryRefFor<Source>` and `make_static_entry_ref(src)`: deduce zero-heap `constinit` `.rodata` entry trampolines that pass small trivially copyable scalars (`<= 2 * sizeof(void*)`) in registers while passing larger payloads (up to `max_register_slot_bytes = 128 B`) as `const T&` to eliminate redundant stack copies in ISRs.
+  - `run_paced_worker_loop(bell, async_driver, paced_driver, arm_paced, tick_period_ms, async_burst_budget)` (`PacedLoopStats` & `SemDoorbell::is_stopped()`): dual-track worker loop pairing bounded-burst asynchronous `EntryCert` discharge (`conduct(burst_budget)`) with single-quantum wall-clock `conduct(1)` stepping over self-fed `Worker -> Worker::lane<K>` (`single_thread`) periodic boards.
+- **Same-Core Multi-Thread & Dual-Track Verification (`examples/`, `tests/`)**:
+  - Add [`examples/same_core_dual_track.cpp`](examples/same_core_dual_track.cpp) demonstrating same-core (`same_core`) multi-stream collapse, non-evaporating `Worker -> Worker::lane<K>` (`single_thread`) self-fed periodic boards with zero spurious self-doorbells, dual-track `RWHead` pacing, monochrome `eval(when(...))` rule reduction, and forward `epoch` O(1) mid-`yield()` cancellation.
+  - Restore full `consteval` and runtime parity between `tests/self_test.cpp` (C++26 Modules) and `tests/headers_self_test.cpp` (C++23 Headers), including multi-field `TripleBuffer` SplitMix64 anti-tear chaos proofs, raw `Root*` decoupled token tests, and same-core dual-track `epoch` cancellation proofs.
+
+### Fixed
+
+- **Export Surface Parity (`src/then.cppm`, `include/waveduct/detail/then.hpp`)**:
+  - Export `waveduct::EndSink` consistently across both the C++26 module (`waveduct:then`) and C++23 header (`<waveduct/detail/then.hpp>`) tracks to match `materialize` and decoupled `EntryCert` / `RWHeadCert` construction over raw frame roots.
+- **Documentation & SMP Host Contract Alignment (`README.md`, `README.zh-CN.md`, `docs/concurrency-model.md`)**:
+  - Align `<waveduct/zephyr_host.hpp>` and `zephyr/Kconfig` documentation with the shipped public symbols (`HostedBoard`, `SpinSharedEntry`, `SemDoorbell`, `StaticEntryRef` / `make_static_entry_ref`, `run_worker_loop`, `run_paced_worker_loop`).
+  - Document the SMP `same_core` CPU-pinning requirement (`k_thread_cpu_pin` when sharing `.core` across preemptive threads under `CONFIG_SMP=y`) and dual-track `conduct(1)` stride pacing semantics.
+
 ## [0.3.0] - 2026-12-28
 
 Dual-track C++26 Modules + GCC 14.3+ C++23 Header-Only / Native Zephyr RTOS Module release, accompanied by orthogonal `EntryCert` / `RWHeadCert` capability decoupling, zero-overhead `constinit`-ready `Board` storage, and the standalone `CooldownArbiter` substrate.

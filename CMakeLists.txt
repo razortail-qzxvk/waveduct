@@ -25,7 +25,7 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
 endif()
 
 project(waveduct
-  VERSION 0.3.0
+  VERSION 0.3.1
   DESCRIPTION "Zero-allocation static SESE dataflow boards, domain-typed hardware registers, and deterministic multi-lane scheduling (C++26 Modules & C++23 Headers / Zephyr Module)"
   HOMEPAGE_URL "https://github.com/razortail-qzxvk/waveduct"
   LANGUAGES CXX
@@ -211,8 +211,12 @@ if(WAVEDUCT_BUILD_EXAMPLES AND WAVEDUCT_BUILD_MODULES)
   add_executable(waveduct_example_quota_micro_stepping examples/quota_micro_stepping.cpp)
   target_link_libraries(waveduct_example_quota_micro_stepping PRIVATE waveduct::waveduct waveduct_build_flags)
 
+  add_executable(waveduct_example_same_core_dual_track examples/same_core_dual_track.cpp)
+  target_link_libraries(waveduct_example_same_core_dual_track PRIVATE waveduct::waveduct waveduct_build_flags)
+
   if(WAVEDUCT_BUILD_TESTS)
     waveduct_register_test(waveduct.example.heterogeneous_board waveduct_example_heterogeneous_board)
     waveduct_register_test(waveduct.example.quota_micro_stepping waveduct_example_quota_micro_stepping)
+    waveduct_register_test(waveduct.example.same_core_dual_track waveduct_example_same_core_dual_track)
   endif()
 endif()
