@@ -4,6 +4,14 @@ All notable changes to `waveduct` will be documented in this file.
 
 The project adheres to Semantic Versioning. Prior to `1.0.0`, minor version increments (`0.x.0`) may introduce breaking API changes to preserve architectural purity.
 
+## [0.3.2] - 2026-12-29
+
+### Added
+
+- **Hierarchical `RWHead` Tree Composition (`waveduct:super`, `<waveduct/detail/super.hpp>`)**:
+  - Allow `make_rw_head<Arbiter>(units...)` and `RWHead<Arbiter, Units...>` to recursively compose sub-`RWHead` instances alongside leaf `RWHeadCert` tokens sharing the same physical `(core, thread)` coordinate (`ValidRWHead<T>`, `ValidRWHeadUnit<T> = ValidRWHeadCert<T> || ValidRWHead<T>`, and normalized `RWHead::Domain`).
+  - Preserves zero-allocation `constinit` residency, move-only linear ownership, associative `ready_count()`, and strict 1-cut-per-`conduct(1)` quantum semantics across arbitrary tree depths while enabling subsystem lane encapsulation, mixed `Quotas` / `Strides` subtrees, and hierarchical fair-queueing (HFQ) group bandwidth inheritance.
+
 ## [0.3.1] - 2026-12-28
 
 ### Added

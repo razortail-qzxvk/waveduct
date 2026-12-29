@@ -133,7 +133,7 @@ Cooperative time-slicing (micro-stepping) of long single-core computations requi
 
 ### 4.2 `CooldownArbiter` (`Strides` / `Quotas`) and Multi-Lane `RWHead`
 
-When a single physical thread (identical `.core` and `.thread`) hosts multiple cooperative lanes (`Domain::lane<1>`, `lane<2>`, ...) operating at different priority ratios, `make_rw_head<Arbiter>(certs...)` binds their `RWHeadCert` tokens into a zero-atomic single-thread execution head driven by the standalone `cooldown_arbiter` substrate:
+When a single physical thread (identical `.core` and `.thread`) hosts multiple cooperative lanes (`Domain::lane<1>`, `lane<2>`, ...) operating at different priority ratios, `make_rw_head<Arbiter>(units...)` recursively binds `RWHeadCert` leaves or sub-`RWHead` trees (`ValidRWHeadUnit`) into a zero-atomic single-thread execution head tree driven by the standalone `cooldown_arbiter` substrate:
 
 - **Two Static Ratio Shells**:
   - `Strides<S0, S1, ...>`: Directly specifies the cooldown stride assigned to each lane after conducting `1` step (zero LCM scaling);
@@ -141,7 +141,8 @@ When a single physical thread (identical `.core` and `.thread`) hosts multiple c
 - **Three Deterministic Arbitration Properties**:
   1. **Overflow-Free Relative Reduction**: Each step subtracts only the minimum cooldown among currently *ready* lanes (`min_cd`), keeping every lane's state strictly bounded within `[0, max(stride)]`;
   2. **Idle Capping Without Debt Accumulation**: Unready lanes clamp at cooldown `0` without banking historical idle credit (preventing CPU starvation bursts upon wakeup), while partially cooled lanes cannot bypass remaining cooldown by briefly going idle;
-  3. **Slow-Lane Tie-Breaking & Backpressure Work Conservation**: When multiple ready lanes hit `cooldown == 0` simultaneously, the lane with the larger stride (lower frequency) steps first to bound tail latency; if a fast lane stalls on downstream backpressure (`!has_ready()`), the arbiter automatically skips it and advances ready slower lanes to drain downstream capacity without deadlock.
+  3. **Slow-Lane Tie-Breaking & Backpressure Work Conservation**: When multiple ready lanes hit `cooldown == 0` simultaneously, the lane with the larger stride (lower frequency) steps first to bound tail latency; if a fast lane stalls on downstream backpressure (`!has_ready()`), the arbiter automatically skips it and advances ready slower lanes to drain downstream capacity without deadlock;
+  4. **Hierarchical Tree Composition & Group Bandwidth Inheritance (HFQ)**: Subsystems can encapsulate internal lanes into a sub-`RWHead` and enroll it inside a parent `make_rw_head` (freely mixing `Quotas` and `Strides` across tree levels while preserving strict 1-cut-per-`conduct(1)` quantum semantics); when a sibling lane inside a subtree goes idle, remaining ready siblings in that subtree inherit the group's full parent quota before yielding capacity to external groups.
 
 ### 4.3 Same-Core Thread Collapse, Self-Fed Lanes & Dual-Track Paced Scheduling
 

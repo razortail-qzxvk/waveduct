@@ -88,7 +88,7 @@ static_assert(verify_heterogeneous_board());
 | `to<Dest, TripleBuffer>()` | Latest-overwrite transition | Wait-free O(1) 3-slot mailbox; `can_push() == true`; **exits Kahn semantics** |
 | `yield()` | Intra-domain micro-step cut | Non-evaporating 1-slot `single_thread` `ToFrame` (`0` atomics, silent doorbell); reverse-topological draining |
 | `EntryCert` / `RWHeadCert` | Orthogonal linear capabilities | Zero-overhead `Board` (`constinit`-ready); `issue_entry()`, `issue_rw_head<D>()`, or bijective `bind_certs<Ds...>()` |
-| `make_rw_head<Arbiter>` | Same-thread lane multiplexer | Driven by `Quotas<Q...>` or `Strides<S...>` (`CooldownArbiter`); bounded relative cooldowns, slow-lane tie-break |
+| `make_rw_head<Arbiter>` | Same-thread lane multiplexer | Driven by `Quotas<Q...>` or `Strides<S...>` (`CooldownArbiter`); supports recursive sub-`RWHead` tree composition (`ValidRWHeadUnit`) |
 | `eval<Domain>(g, args...)` | Monochrome direct evaluator | Constrained by `Evaluable` (`!has_cut`); full `constexpr` / `consteval` support |
 | `waveduct::zephyr` | Zephyr RTOS host lower half | Opt-in `<waveduct/zephyr_host.hpp>`: `HostedBoard`, `SpinSharedEntry`, `SemDoorbell`, `StaticEntryRef` / `make_static_entry_ref`, `run_worker_loop` & `run_paced_worker_loop` |
 
@@ -119,7 +119,7 @@ manifest:
   projects:
     - name: waveduct
       url: https://github.com/razortail-qzxvk/waveduct
-      revision: v0.3.1
+      revision: v0.3.2
       path: modules/lib/waveduct
 ```
 

@@ -688,6 +688,105 @@ constexpr bool test_same_core_dual_track_and_epoch_cancellation() {
   return committed_score == 42 && aborted_slices == 1 && !paced_rw_head.has_ready() && !async_rw_head.has_ready();
 }
 
+using TreeLaneA = MainLoop::lane<11>;
+using TreeLaneB = MainLoop::lane<12>;
+using TreeLaneC = MainLoop::lane<13>;
+
+constinit int g_tree_static_acc = 0;
+constinit auto g_tree_b1 = make_board<std::type_identity<Isr50k(int)>>(to<TreeLaneA, 2>() | then([](int x) { g_tree_static_acc += x; }));
+constinit auto g_tree_b2 = make_board<std::type_identity<Isr50k(int)>>(to<TreeLaneB, 2>() | then([](int x) { g_tree_static_acc += x * 2; }));
+constinit auto g_tree_b3 = make_board<std::type_identity<Isr50k(int)>>(to<TreeLaneC, 2>() | then([](int x) { g_tree_static_acc += x * 3; }));
+
+constinit const auto g_tree_e1 = g_tree_b1.issue_entry();
+constinit const auto g_tree_e2 = g_tree_b2.issue_entry();
+constinit const auto g_tree_e3 = g_tree_b3.issue_entry();
+
+constinit auto g_static_nested_rw_head = make_rw_head<Quotas<2, 1>>(
+    make_rw_head<Strides<1, 2>>(
+        g_tree_b1.issue_rw_head<TreeLaneA>(),
+        g_tree_b2.issue_rw_head<TreeLaneB>()),
+    g_tree_b3.issue_rw_head<TreeLaneC>());
+
+constexpr bool test_hierarchical_rw_head_tree_composition() {
+  using Lane1 = MainLoop::lane<1>;
+  using Lane2 = MainLoop::lane<2>;
+  using Lane3 = MainLoop::lane<3>;
+  using IsrLane1 = Isr50k::lane<1>;
+  using IsrLane2 = Isr50k::lane<2>;
+  using DspLane1 = DspCore1::lane<1>;
+  using DspLane2 = DspCore1::lane<2>;
+
+  std::array<int, 12> t_trace{};
+  std::size_t t_pos = 0;
+  int t_sum = 0;
+
+  auto b1 = make_board<std::type_identity<Isr50k(int)>>(to<Lane1, 8>() | then([&](int x) {
+                                                           t_trace[t_pos++] = 1;
+                                                           t_sum += x;
+                                                         }));
+  auto b2 = make_board<std::type_identity<Isr50k(int)>>(to<Lane2, 8>() | then([&](int x) {
+                                                           t_trace[t_pos++] = 2;
+                                                           t_sum += x;
+                                                         }));
+  auto b3 = make_board<std::type_identity<Isr50k(int)>>(to<Lane3, 8>() | then([&](int x) {
+                                                           t_trace[t_pos++] = 3;
+                                                           t_sum += x;
+                                                         }));
+
+  auto isr_b1 = make_board<std::type_identity<MainLoop(int)>>(to<IsrLane1, 2>() | then([](int) {}));
+  auto isr_b2 = make_board<std::type_identity<MainLoop(int)>>(to<IsrLane2, 2>() | then([](int) {}));
+  auto dsp_b1 = make_board<std::type_identity<MainLoop(int)>>(to<DspLane1, 2>() | then([](int) {}));
+  auto dsp_b2 = make_board<std::type_identity<MainLoop(int)>>(to<DspLane2, 2>() | then([](int) {}));
+
+  auto [e1, c1] = b1.bind_certs<Lane1>();
+  auto [e2, c2] = b2.bind_certs<Lane2>();
+  auto [e3, c3] = b3.bind_certs<Lane3>();
+
+  auto sub_12 = make_rw_head<Strides<1, 1>>(std::move(c1), std::move(c2));
+  auto sub_isr = make_rw_head<Quotas<1, 1>>(isr_b1.issue_rw_head<IsrLane1>(), isr_b2.issue_rw_head<IsrLane2>());
+  auto sub_dsp = make_rw_head<Quotas<1, 1>>(dsp_b1.issue_rw_head<DspLane1>(), dsp_b2.issue_rw_head<DspLane2>());
+
+  using Sub12T = decltype(sub_12);
+  using SubIsrT = decltype(sub_isr);
+  using SubDspT = decltype(sub_dsp);
+  using C3T = decltype(c3);
+  using E1T = decltype(e1);
+
+  static_assert(ValidRWHead<Sub12T> && ValidRWHeadUnit<Sub12T> && !ValidRWHeadCert<Sub12T>);
+  static_assert(ValidRWHeadCert<C3T> && ValidRWHeadUnit<C3T> && !ValidRWHead<C3T>);
+  static_assert(CanMakeRWHead<Quotas<2, 1>, Sub12T, C3T>);
+  static_assert(!CanMakeRWHead<Quotas<2, 1>, Sub12T>);
+  static_assert(!CanMakeRWHead<Quotas<2, 1>, Sub12T, E1T>);
+  static_assert(!CanMakeRWHead<Quotas<2, 1>, Sub12T, SubIsrT>);
+  static_assert(!CanMakeRWHead<Quotas<2, 1>, Sub12T, SubDspT>);
+
+  auto root_head = make_rw_head<Quotas<2, 1>>(std::move(sub_12), std::move(c3));
+  if (sub_12.valid() || c3.valid() || !root_head.valid()) return false;
+
+  e1.admit(3);
+  e1.admit(3);
+  e2.admit(4);
+  e2.admit(4);
+  e3.admit(5);
+  e3.admit(5);
+  if (root_head.ready_count() != 3) return false;
+  if (root_head.conduct(6) != 6 || root_head.has_ready() || t_sum != 24) return false;
+  if (!(t_trace[0] == 3 && t_trace[1] == 1 && t_trace[2] == 2 && t_trace[3] == 3 && t_trace[4] == 1 && t_trace[5] == 2)) {
+    return false;
+  }
+
+  for (int i = 0; i < 4; ++i) e1.admit(2);
+  e3.admit(5);
+  e3.admit(5);
+  if (root_head.ready_count() != 2) return false;
+  if (root_head.conduct_until_quiescent() != 6 || root_head.has_ready()) return false;
+  if (!(t_trace[6] == 3 && t_trace[7] == 1 && t_trace[8] == 1 && t_trace[9] == 3 && t_trace[10] == 1 && t_trace[11] == 1)) {
+    return false;
+  }
+
+  return t_sum == 42;
+}
+
 using StaticFastLane = MainLoop::lane<1>;
 using StaticSlowLane = MainLoop::lane<2>;
 using StaticEvt = std::variant<int, unsigned>;
@@ -725,6 +824,12 @@ bool test_runtime_constinit_and_single_thread_doorbell_suppression() {
   g_static_self_entry.admit(4);
   if (g_static_coop_head.conduct_until_quiescent() != 3 || g_static_acc != 42) return false;
 
+  g_tree_static_acc = 0;
+  g_tree_e1.admit(6);
+  g_tree_e2.admit(9);
+  g_tree_e3.admit(6);
+  if (g_static_nested_rw_head.conduct_until_quiescent() != 3 || g_tree_static_acc != 42) return false;
+
   g_doorbell_rings.store(0u, std::memory_order_relaxed);
   int out = 0;
   auto board = make_board<std::type_identity<Isr50k(int)>>(
@@ -751,6 +856,7 @@ static_assert(test_consteval_multithread_chaos_verification());
 static_assert(test_triple_buffer_and_rw_head_and_yield());
 static_assert(test_same_thread_quota_and_decoupled_roundtrip());
 static_assert(test_same_core_dual_track_and_epoch_cancellation());
+static_assert(test_hierarchical_rw_head_tree_composition());
 
 } // namespace
 
@@ -765,6 +871,7 @@ int main() {
       test_triple_buffer_and_rw_head_and_yield() &&
       test_same_thread_quota_and_decoupled_roundtrip() &&
       test_same_core_dual_track_and_epoch_cancellation() &&
+      test_hierarchical_rw_head_tree_composition() &&
       test_runtime_constinit_and_single_thread_doorbell_suppression();
   return ok ? 0 : 1;
 }

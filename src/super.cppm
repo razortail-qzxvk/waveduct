@@ -455,17 +455,24 @@ inline constexpr bool is_rw_head_cert_v<RWHeadCert<Root, D>> = true;
 export template <typename T>
 concept ValidRWHeadCert = is_rw_head_cert_v<T>;
 
+export template <typename T>
+inline constexpr bool is_rw_head_v = false;
+export template <typename T>
+concept ValidRWHead = is_rw_head_v<T>;
+export template <typename T>
+concept ValidRWHeadUnit = ValidRWHeadCert<T> || ValidRWHead<T>;
+
 template <typename... Certs>
 concept SamePhysicalRWHead =
     (sizeof...(Certs) >= 2) &&
-    (ValidRWHeadCert<Certs> && ...) &&
+    (ValidRWHeadUnit<Certs> && ...) &&
     (((Certs... [0]::Domain::desc.core == Certs::Domain::desc.core) &&
       (Certs... [0]::Domain::desc.thread == Certs::Domain::desc.thread)) &&
      ...);
 
 // Same-thread multi-lane cooperative multiplexer (`RWHead<Arbiter, Certs...>`):
-// - Aggregates `>= 2` `RWHeadCert`s sharing the same physical `(core, thread)`
-//   (including round-trip or self-yielding boards, since `RWHeadCert` is orthogonal to `EntryCert`).
+// - Recursively aggregates `>= 2` `RWHeadCert` leaves or sub-`RWHead` trees (`ValidRWHeadUnit`)
+//   sharing the same physical `(core, thread)`.
 // - Driven by `Strides<Ss...>` or `Quotas<Qs...>` via `cooldown_arbiter`.
 export template <cooldown_arbiter::valid_arbiter Arbiter, typename... Certs>
   requires(Arbiter::size == sizeof...(Certs)) && SamePhysicalRWHead<Certs...>
@@ -476,6 +483,7 @@ public:
   constexpr RWHead(RWHead&&) noexcept = default;
   constexpr RWHead& operator=(RWHead&&) noexcept = default;
 
+  using Domain = ::waveduct::Domain<Certs... [0]::Domain::desc>;
   using ArbiterType = Arbiter;
   static constexpr std::size_t lane_count = sizeof...(Certs);
   static constexpr auto strides = Arbiter::strides;
@@ -542,6 +550,10 @@ public:
     return total;
   }
 };
+
+template <cooldown_arbiter::valid_arbiter Arbiter, typename... Certs>
+  requires(Arbiter::size == sizeof...(Certs)) && SamePhysicalRWHead<Certs...>
+inline constexpr bool is_rw_head_v<RWHead<Arbiter, Certs...>> = true;
 
 export template <cooldown_arbiter::valid_arbiter Arbiter, typename... Certs>
   requires(Arbiter::size == sizeof...(Certs)) && SamePhysicalRWHead<Certs...>

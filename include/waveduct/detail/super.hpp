@@ -443,12 +443,19 @@ inline constexpr bool is_rw_head_cert_v<RWHeadCert<Root, D>> = true;
 template <typename T>
 concept ValidRWHeadCert = is_rw_head_cert_v<T>;
 
+template <typename T>
+inline constexpr bool is_rw_head_v = false;
+template <typename T>
+concept ValidRWHead = is_rw_head_v<T>;
+template <typename T>
+concept ValidRWHeadUnit = ValidRWHeadCert<T> || ValidRWHead<T>;
+
 namespace detail {
 
 template <typename... Certs>
 concept SamePhysicalRWHead =
     (sizeof...(Certs) >= 2) &&
-    (ValidRWHeadCert<Certs> && ...) &&
+    (ValidRWHeadUnit<Certs> && ...) &&
     (((PackAt<0, Certs...>::Domain::desc.core == Certs::Domain::desc.core) &&
       (PackAt<0, Certs...>::Domain::desc.thread == Certs::Domain::desc.thread)) &&
      ...);
@@ -464,6 +471,7 @@ public:
   constexpr RWHead(RWHead&&) noexcept = default;
   constexpr RWHead& operator=(RWHead&&) noexcept = default;
 
+  using Domain = ::waveduct::Domain<detail::PackAt<0, Certs...>::Domain::desc>;
   using ArbiterType = Arbiter;
   static constexpr std::size_t lane_count = sizeof...(Certs);
   static constexpr auto strides = Arbiter::strides;
@@ -530,6 +538,10 @@ public:
     return total;
   }
 };
+
+template <cooldown_arbiter::valid_arbiter Arbiter, typename... Certs>
+  requires(Arbiter::size == sizeof...(Certs)) && detail::SamePhysicalRWHead<Certs...>
+inline constexpr bool is_rw_head_v<RWHead<Arbiter, Certs...>> = true;
 
 template <cooldown_arbiter::valid_arbiter Arbiter, typename... Certs>
   requires(Arbiter::size == sizeof...(Certs)) && detail::SamePhysicalRWHead<Certs...>

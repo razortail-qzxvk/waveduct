@@ -88,7 +88,7 @@ static_assert(verify_heterogeneous_board());
 | `to<Dest, TripleBuffer>()` | 最新截面覆盖切域寄存器 | Wait-Free O(1) 三缓冲；写侧 `can_push()` 恒真斩断背压；**显式脱离 Kahn 无损语义** |
 | `yield()` | 同域微步切口节点 | 非蒸发单槽 `single_thread` `ToFrame`（0 原子指令、自动静默门铃）；遵循逆拓扑优先出清律 |
 | `EntryCert` / `RWHeadCert` | 正交线性能力凭证 | 零空间税 `Board`（支持 `constinit` 静态发证）；支持 `issue_entry()`、`issue_rw_head<D>()` 与双射 `bind_certs<Ds...>()` |
-| `make_rw_head<Arbiter>` | 同线程多舱仲裁读写头 | 由 `Quotas<Q...>` 或 `Strides<S...>`（`CooldownArbiter`）驱动；相对扣减永不溢出，空闲封顶，平局慢舱优先 |
+| `make_rw_head<Arbiter>` | 同线程多舱仲裁读写头 | 由 `Quotas<Q...>` 或 `Strides<S...>`（`CooldownArbiter`）驱动；支持子 `RWHead` 递归树状组合（`ValidRWHeadUnit`）与组内空闲配额继承 |
 | `eval<Domain>(g, args...)` | 单色无切口图即时求值 | 受 `Evaluable` 概念约束（`!has_cut`）；完整支持 `constexpr` / `consteval` |
 | `waveduct::zephyr` | Zephyr RTOS 宿主下半部 | 按需包含 `<waveduct/zephyr_host.hpp>`：`HostedBoard`、`SpinSharedEntry`、`SemDoorbell`、`StaticEntryRef` / `make_static_entry_ref`、`run_worker_loop` 与 `run_paced_worker_loop` |
 
@@ -119,7 +119,7 @@ manifest:
   projects:
     - name: waveduct
       url: https://github.com/razortail-qzxvk/waveduct
-      revision: v0.3.1
+      revision: v0.3.2
       path: modules/lib/waveduct
 ```
 
