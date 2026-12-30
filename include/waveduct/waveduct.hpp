@@ -4,9 +4,7 @@
 
 #pragma once
 
-// Primary C++23 header-only entry point for waveduct (GCC 14.3+ / Clang 19+).
-// For Zephyr RTOS lower-half host primitives (`SemDoorbell`, `SpinSharedEntry`,
-// `StaticEntryRef`, `HostedBoard`), include `<waveduct/zephyr_host.hpp>`.
+// Primary freestanding C++23 header-only entry point for waveduct (GCC 14.3+ / Clang 19+).
 
 #include "cooldown_arbiter.hpp"
 #include "shift_register.hpp"

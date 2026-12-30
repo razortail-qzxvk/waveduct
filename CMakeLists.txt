@@ -25,7 +25,7 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
 endif()
 
 project(waveduct
-  VERSION 0.3.2
+  VERSION 0.3.3
   DESCRIPTION "Zero-allocation static SESE dataflow boards, domain-typed hardware registers, and deterministic multi-lane scheduling (C++26 Modules & C++23 Headers / Zephyr Module)"
   HOMEPAGE_URL "https://github.com/razortail-qzxvk/waveduct"
   LANGUAGES CXX

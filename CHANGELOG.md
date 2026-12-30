@@ -4,6 +4,14 @@ All notable changes to `waveduct` will be documented in this file.
 
 The project adheres to Semantic Versioning. Prior to `1.0.0`, minor version increments (`0.x.0`) may introduce breaking API changes to preserve architectural purity.
 
+## [0.3.3] - 2026-12-30
+
+### Removed
+
+- **Unbundle Opinionated Zephyr Host Wrapper (`<waveduct/zephyr_host.hpp>`)**:
+  - Remove `<waveduct/zephyr_host.hpp>` (`namespace waveduct::zephyr`) from the library distribution while retaining the native Zephyr module manifest (`zephyr/module.yml`, `CONFIG_WAVEDUCT`) for pure freestanding upper-half header integration (`<waveduct/waveduct.hpp>`).
+  - Keeps `waveduct` strictly focused on the OS-agnostic upper-half dataflow kernel and standalone register/arbiter substrates while lower-half RTOS hosting patterns are battle-tested in production firmware before reintroducing an official host adapter (documented in `docs/known-limitations.md`).
+
 ## [0.3.2] - 2026-12-29
 
 ### Added

@@ -70,3 +70,18 @@ Pay special attention to **P2's composition sensitivity**: inserting `to<OtherDo
 
 - Payloads entering `when` confluence, `to` domain cuts, or `yield()` micro-steps must satisfy `std::is_trivially_destructible_v` (and payloads crossing `to` / `yield()` must fit within `max_register_slot_bytes = 128` without bare mutable `T&`).
 - Non-trivially-destructible move-only types (such as `std::unique_ptr<T>`) remain supported in cut-free linear `then`, synchronous `route` / `match`, and `eval` pipelines that never park into a `DuctSlot`.
+
+---
+
+## 4. No Pre-Packaged RTOS Lower-Half Host Adapter Yet
+
+`waveduct` currently ships **only the OS-agnostic upper-half dataflow kernel** (`<waveduct/waveduct.hpp>`) and standalone register/arbiter substrates, even when mounted as a native Zephyr RTOS module (`CONFIG_WAVEDUCT`). It intentionally does **not** bundle a pre-packaged RTOS lower-half host wrapper (such as the experimental `<waveduct/zephyr_host.hpp>` retired in `0.3.3`).
+
+Designing a genuinely general, zero-footgun RTOS lower-half host is deceptively non-trivial in production firmware:
+
+- **Static Certificate Ownership Discipline**: Enforcing single-issuance invariants for `board.issue_entry()` and `board.issue_rw_head<D>()` across `constinit` translation units without dynamic registration or hidden global locks.
+- **Admission Locking Trade-offs**: Choosing between ISR-safe spinlocks (`k_spinlock`), priority-inheriting mutexes (`k_mutex`), and lock-free single-producer paths at `EntryCert` boundaries under board-specific interrupt-latency budgets.
+- **Zero-Heap C/ISR Interop & Startup Causality**: Bridging C driver/ISR callbacks to anonymous graph `Root` types via `.rodata` trampolines while ordering thread startup, SMP CPU pinning (`same_core`), and initial wave arming cleanly.
+- **Dual-Track Time & Event Hosting**: Coupling event-driven doorbells (`DomainDesc::notify`) with wall-clock periodic ticks (`ms -> Strides` / `Quotas`) without spurious self-wakeups or burst starvation.
+
+Until these lower-half patterns have been thoroughly battle-tested and distilled across real industrial firmware deployments, downstream projects should write a thin, project-specific lower-half host layer directly against their native RTOS primitives. An official RTOS host adapter will only be reintroduced once its abstractions are proven mature in production.

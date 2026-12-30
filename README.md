@@ -23,7 +23,7 @@ To guarantee compile-time and cycle-level determinism, `waveduct` enforces stric
 - **Driven by Embedded & Control Practice**: Evolution is guided by real bare-metal, RTOS (Zephyr), and heterogeneous multi-core workloads rather than general-purpose dynamic task wishlists.
 - **Static GALS Topology & SESE Domain Conservation**: Graph topology and execution domains (`std::type_identity<Domain(Args...)>`) are fixed at compile time. `then`, `route`, `match`, and `when` strictly conserve `Domain` across SESE entry and exit; **`to` is the sole domain-crossing primitive**. Runtime graph mutation is intentionally unsupported.
 - **Zero-Overhead Residency & Topology-Deduced Synchronization**: `Board` (`sizeof(Board) == Board::root_bytes`), `WhenFrame`, `RouteFrame`, `ShiftRegister`, and `TripleBuffer` are non-movable, `constinit`-capable, and constructed in place via C++17 guaranteed copy elision. Cut-free subgraphs compile down to direct synchronous calls (`0` atomics, `0` state bytes); cross-domain `to` edges automatically deduce `single_thread` (non-atomic + compile-time doorbell suppression), `same_core` (`relaxed` + `atomic_signal_fence`, zero hardware bus barriers), or `cross_core` (`acquire`/`release` + `128 B` cache-line isolation).
-- **Upper-Half / Lower-Half Split & Orthogonal Capabilities**: The freestanding upper-half kernel issues decoupled move-only `EntryCert<InDuct, Root>` (pulse admission) and `RWHeadCert<Root, D>` (register discharge) tokens with zero OS dependencies. Platform lower-half adapters (such as `<waveduct/zephyr_host.hpp>` for Zephyr RTOS) bind interrupt-safe `SpinSharedEntry` MPSC admission, ISR-safe `SemDoorbell` notifications, zero-allocation `.rodata` `StaticEntryRef` trampolines, and quiescent or dual-track paced worker loops.
+- **Upper-Half / Lower-Half Split & Orthogonal Capabilities**: `waveduct` intentionally ships only the freestanding OS-agnostic upper-half kernel, issuing decoupled move-only `EntryCert<InDuct, Root>` (pulse admission) and `RWHeadCert<Root, D>` (register discharge) tokens with zero OS header dependencies. Platform lower-half glue (such as RTOS `k_sem` doorbells, `k_spinlock` / `std::mutex` MPSC admission wrappers, `.rodata` driver trampolines, and quiescent or paced worker loops) stays lightweight and bespoke to each firmware or host application.
 - **Bounded Kahn Backpressure vs. Overwrite Sampling**: `to<Dest, Cap>()` (`ShiftRegister`) forms a lossless **Bounded Kahn Process Network** paired with a 1-byte single-wave lock on enclosing async SESE supernodes. `to<Dest, TripleBuffer>()` explicitly exits Kahn semantics for wait-free latest-value overwrite (`Producer Rate >> Consumer Rate`).
 - **Exception, Trap & Pre-`v1.0` Baseline**: Built cleanly under `-fno-exceptions -fno-rtti` with zero `<cstdlib>` `std::abort()` dependency. Contract violations (`TrapReason`) fail compilation in `consteval` proofs and invoke a user-supplied `extern "C" void waveduct_trap_hook(waveduct::TrapReason) noexcept` before trapping at runtime. Full freedom is retained prior to `v1.0.0` to refine public APIs for architectural purity.
 
@@ -90,7 +90,6 @@ static_assert(verify_heterogeneous_board());
 | `EntryCert` / `RWHeadCert` | Orthogonal linear capabilities | Zero-overhead `Board` (`constinit`-ready); `issue_entry()`, `issue_rw_head<D>()`, or bijective `bind_certs<Ds...>()` |
 | `make_rw_head<Arbiter>` | Same-thread lane multiplexer | Driven by `Quotas<Q...>` or `Strides<S...>` (`CooldownArbiter`); supports recursive sub-`RWHead` tree composition (`ValidRWHeadUnit`) |
 | `eval<Domain>(g, args...)` | Monochrome direct evaluator | Constrained by `Evaluable` (`!has_cut`); full `constexpr` / `consteval` support |
-| `waveduct::zephyr` | Zephyr RTOS host lower half | Opt-in `<waveduct/zephyr_host.hpp>`: `HostedBoard`, `SpinSharedEntry`, `SemDoorbell`, `StaticEntryRef` / `make_static_entry_ref`, `run_worker_loop` & `run_paced_worker_loop` |
 
 `shift_register` (`ShiftRegister`), `triple_buffer` (`TripleBuffer`), and `cooldown_arbiter` (`Strides` / `Quotas`) are also exported as **standalone zero-graph-dependency building blocks** via C++26 `import` or `<waveduct/{shift_register,triple_buffer,cooldown_arbiter}.hpp>`.
 
@@ -99,12 +98,12 @@ static_assert(verify_heterogeneous_board());
 ## Repository Layout
 
 - [`zephyr/`](zephyr/): Native Zephyr RTOS module manifest ([`module.yml`](zephyr/module.yml)), [`Kconfig`](zephyr/Kconfig) (`CONFIG_WAVEDUCT`), and [`CMakeLists.txt`](zephyr/CMakeLists.txt).
-- [`include/waveduct/`](include/waveduct/): GCC 14.3+ / Clang C++23 header-only distribution ([`waveduct.hpp`](include/waveduct/waveduct.hpp), standalone substrates, and opt-in [`zephyr_host.hpp`](include/waveduct/zephyr_host.hpp)).
+- [`include/waveduct/`](include/waveduct/): Freestanding GCC 14.3+ / Clang C++23 header-only distribution ([`waveduct.hpp`](include/waveduct/waveduct.hpp) and standalone substrates).
 - [`src/`](src/): Canonical C++26 module sources (`shift_register.cppm`, `triple_buffer.cppm`, `cooldown_arbiter.cppm`, and `waveduct` partitions `:extra`, `:then`, `:route`, `:when`, `:to`, `:eval`, `:super`).
 - [`tests/`](tests/): Standalone substrate tests ([`standalone_registers_test.cpp`](tests/standalone_registers_test.cpp)), C++26 module `consteval` + multithreaded suite ([`self_test.cpp`](tests/self_test.cpp)), and freestanding C++23 header proof suite ([`headers_self_test.cpp`](tests/headers_self_test.cpp)).
 - [`examples/`](examples/): Heterogeneous ISR/MainLoop/DSP pipeline ([`heterogeneous_board.cpp`](examples/heterogeneous_board.cpp)), single-core `RWHead` cooldown micro-stepping ([`quota_micro_stepping.cpp`](examples/quota_micro_stepping.cpp)), and same-core dual-track paced scheduling with forward `epoch` cancellation ([`same_core_dual_track.cpp`](examples/same_core_dual_track.cpp)).
 - [`docs/concurrency-model.md`](docs/concurrency-model.md): Architectural rationale covering GALS, Node/Thread/Super dimensions, Upper-Half / Lower-Half split, and Bounded KPN vs. `TripleBuffer`.
-- [`docs/known-limitations.md`](docs/known-limitations.md): Out-of-band state coupling anti-patterns, async SESE + `TripleBuffer` composition rules, and `JoinSlot` reference lifetimes.
+- [`docs/known-limitations.md`](docs/known-limitations.md): Out-of-band state coupling anti-patterns, async SESE + `TripleBuffer` composition rules, `JoinSlot` reference lifetimes, and why an official RTOS lower-half host adapter is deferred until mature in production firmware.
 
 ---
 
@@ -119,11 +118,11 @@ manifest:
   projects:
     - name: waveduct
       url: https://github.com/razortail-qzxvk/waveduct
-      revision: v0.3.2
+      revision: master # or pin a release tag / commit SHA
       path: modules/lib/waveduct
 ```
 
-Enable C++23 and `CONFIG_WAVEDUCT` in `prj.conf`, then include `<waveduct/waveduct.hpp>` (or `<waveduct/zephyr_host.hpp>` for Zephyr kernel primitives):
+Enable C++23 and `CONFIG_WAVEDUCT` in `prj.conf`, then include `<waveduct/waveduct.hpp>`:
 
 ```ini
 CONFIG_CPP=y

@@ -23,7 +23,7 @@
 - **由嵌入式与工业控制场景驱动**：演进服务于裸机高频控制、RTOS（Zephyr）与异构多核固件实战，不追求通用动态任务图特性堆砌。
 - **静态 GALS 拓扑与 SESE 域守恒**：计算图拓扑与执行域管道（`std::type_identity<Domain(Args...)>`）在编译期固定。`then`、`route`、`match` 与 `when` 严格保证进出域一致；**全语言唯 `to` 原语允许切域**，不支持运行期动态改图。
 - **零额外管理开销与按拓扑自动分级同步**：`Board`（`sizeof(Board) == Board::root_bytes`）、`WhenFrame`、`RouteFrame`、`ShiftRegister` 与 `TripleBuffer` 均不可移动、支持 `constinit` 静态段常驻并经 C++17 强制拷贝消除原地构造。无切口同域子图直穿为零原子指令、零状态字节；跨域 `to` 自动编译期推导 `single_thread`（普通非原子读写 + 编译期自动静默门铃回调）、`same_core`（`relaxed` + `atomic_signal_fence`，零硬件总线屏障）或 `cross_core`（`acquire`/`release` + `128 B` 缓存行隔离）。
-- **上下半部分离与正交线性凭证**：Freestanding 上半部内核零 OS 头文件依赖，将入口点火权 `EntryCert<InDuct, Root>` 与切口放电步进权 `RWHeadCert<Root, D>` 彻底解耦；平台下半部适配层（如面向 Zephyr RTOS 的 `<waveduct/zephyr_host.hpp>`）按需封装 `SpinSharedEntry` MPSC 自旋锁共享入口、ISR 安全 `SemDoorbell` 信号量门铃、`.rodata` 零分配类型擦除跳板 `StaticEntryRef` / `make_static_entry_ref` 以及清仓或双轨节拍驱动循环。
+- **上下半部分离与正交线性凭证**：`waveduct` 刻意仅交付零 OS 头文件依赖的 Freestanding 上半部内核，将入口点火权 `EntryCert<InDuct, Root>` 与切口放电步进权 `RWHeadCert<Root, D>` 彻底解耦；平台下半部物理适配（如 RTOS `k_sem` 门铃、`k_spinlock` / `std::mutex` MPSC 共享入口、`.rodata` 函数指针跳板与工作线程驱动循环）不预设绑定教条，由下游固件或宿主应用按需轻量自建。
 - **有界 Kahn 背压网络与覆盖采样分立**：`to<Dest, Cap>()`（`ShiftRegister`）配合异步 SESE 1 字节单波锁构成无损保序的**有界 Kahn 进程网络**；`to<Dest, TripleBuffer>()` 显式脱离 Kahn 模型，为“快写远快于慢读”场景提供写侧 Wait-Free 最新截面覆盖。
 - **无异常安全陷阱与 `v1.0` 前演进自由**：原生兼容 `-fno-exceptions -fno-rtti` 且零 `<cstdlib>` `std::abort()` 依赖。契约违例（`TrapReason`）在 `consteval` 中阻断编译，在运行期统一调用宿主实现的 `extern "C" void waveduct_trap_hook(waveduct::TrapReason) noexcept` 后触发硬件陷阱。在 `v1.0.0` 定型前保留重构公开 API 的自由。
 
@@ -90,7 +90,6 @@ static_assert(verify_heterogeneous_board());
 | `EntryCert` / `RWHeadCert` | 正交线性能力凭证 | 零空间税 `Board`（支持 `constinit` 静态发证）；支持 `issue_entry()`、`issue_rw_head<D>()` 与双射 `bind_certs<Ds...>()` |
 | `make_rw_head<Arbiter>` | 同线程多舱仲裁读写头 | 由 `Quotas<Q...>` 或 `Strides<S...>`（`CooldownArbiter`）驱动；支持子 `RWHead` 递归树状组合（`ValidRWHeadUnit`）与组内空闲配额继承 |
 | `eval<Domain>(g, args...)` | 单色无切口图即时求值 | 受 `Evaluable` 概念约束（`!has_cut`）；完整支持 `constexpr` / `consteval` |
-| `waveduct::zephyr` | Zephyr RTOS 宿主下半部 | 按需包含 `<waveduct/zephyr_host.hpp>`：`HostedBoard`、`SpinSharedEntry`、`SemDoorbell`、`StaticEntryRef` / `make_static_entry_ref`、`run_worker_loop` 与 `run_paced_worker_loop` |
 
 底层无图耦合基础组件 `shift_register`（`ShiftRegister`）、`triple_buffer`（`TripleBuffer`）与 `cooldown_arbiter`（`Strides` / `Quotas`）均可独立通过 C++26 `import` 或 `<waveduct/{shift_register,triple_buffer,cooldown_arbiter}.hpp>` 单独使用。
 
@@ -99,12 +98,12 @@ static_assert(verify_heterogeneous_board());
 ## 目录结构
 
 - [`zephyr/`](zephyr/)：原生 Zephyr RTOS 模块清单（[`module.yml`](zephyr/module.yml)）、[`Kconfig`](zephyr/Kconfig)（`CONFIG_WAVEDUCT`）与 [`CMakeLists.txt`](zephyr/CMakeLists.txt)。
-- [`include/waveduct/`](include/waveduct/)：GCC 14.3+ / Clang C++23 头文件发行版（[`waveduct.hpp`](include/waveduct/waveduct.hpp)、独立基础底座及可选宿主下半部 [`zephyr_host.hpp`](include/waveduct/zephyr_host.hpp)）。
+- [`include/waveduct/`](include/waveduct/)：Freestanding GCC 14.3+ / Clang C++23 头文件发行版（[`waveduct.hpp`](include/waveduct/waveduct.hpp) 及三大独立基础底座）。
 - [`src/`](src/)：C++26 Modules 母本源码（`shift_register.cppm`、`triple_buffer.cppm`、`cooldown_arbiter.cppm` 及 `waveduct` 分区 `:extra`、`:then`、`:route`、`:when`、`:to`、`:eval`、`:super`）。
 - [`tests/`](tests/)：独立底座测试（[`standalone_registers_test.cpp`](tests/standalone_registers_test.cpp)）、C++26 模块全量 `consteval` + 多线程自检（[`self_test.cpp`](tests/self_test.cpp)）与 Freestanding C++23 头文件证明套件（[`headers_self_test.cpp`](tests/headers_self_test.cpp)）。
 - [`examples/`](examples/)：异构 ISR/MainLoop/DSP 混合寄存器流水线（[`heterogeneous_board.cpp`](examples/heterogeneous_board.cpp)）、单核多舱 `RWHead` 冷却步幅微步调度（[`quota_micro_stepping.cpp`](examples/quota_micro_stepping.cpp)）与同核双轨节拍变速及前向 `epoch` 熔断（[`same_core_dual_track.cpp`](examples/same_core_dual_track.cpp)）。
 - [`docs/concurrency-model.md`](docs/concurrency-model.md)：GALS 结构、三维正交机制、上下半部分层契约及有界 KPN vs. `TripleBuffer` 边界设计文档。
-- [`docs/known-limitations.md`](docs/known-limitations.md)：严禁管道外共享可变状态、异步 SESE 单波锁与内部 `TripleBuffer` 复合边界及 `JoinSlot` 引用生命周期说明。
+- [`docs/known-limitations.md`](docs/known-limitations.md)：严禁管道外共享可变状态、异步 SESE 单波锁与内部 `TripleBuffer` 复合边界、`JoinSlot` 引用生命周期，以及官方 RTOS 下半部宿主层待真实固件打磨成熟后再行发布的说明。
 
 ---
 
@@ -119,11 +118,11 @@ manifest:
   projects:
     - name: waveduct
       url: https://github.com/razortail-qzxvk/waveduct
-      revision: v0.3.2
+      revision: master # 或锁定具体 release tag / commit SHA
       path: modules/lib/waveduct
 ```
 
-在固件 `prj.conf` 中开启 C++23 与 `CONFIG_WAVEDUCT`，按需包含 `<waveduct/waveduct.hpp>`（纯内核）或 `<waveduct/zephyr_host.hpp>`（含 Zephyr 内核适配原语）：
+在固件 `prj.conf` 中开启 C++23 与 `CONFIG_WAVEDUCT`，即可直接包含纯内核头 `<waveduct/waveduct.hpp>`：
 
 ```ini
 CONFIG_CPP=y

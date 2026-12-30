@@ -7,5 +7,5 @@ config WAVEDUCT
 	select REQUIRES_FULL_LIBCPP
 	help
 	  Enable header-only C++23 domain-typed SESE dataflow boards (waveduct::Board,
-	  EntryCert, RWHeadCert, RWHead), Zephyr RTOS host adapters (waveduct/zephyr_host.hpp),
-	  and standalone ShiftRegister / TripleBuffer / CooldownArbiter primitives.
+	  EntryCert, RWHeadCert, RWHead) and standalone ShiftRegister / TripleBuffer /
+	  CooldownArbiter primitives.
